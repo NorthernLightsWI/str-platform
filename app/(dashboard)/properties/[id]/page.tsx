@@ -3,6 +3,7 @@ import { createClient }      from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { computeHealthScore, type HealthInput } from "@/lib/health-score"
 import { getMarketDefaults, aggregateBookings, computeBenchmark, type PropertyMeta } from "@/lib/benchmarks"
+import type { AlertItem } from "@/components/alerts/alert-list"
 import { nightsInWindow } from "@/lib/metrics"
 import {
   PropertyDetailClient,
@@ -165,6 +166,15 @@ export default async function PropertyDetailPage({
       .filter((r: any) => r.id !== id)
       .map((r: any) => ({ id: r.id, name: r.internal_name || r.external_name }))
   }
+
+  // ── Thermostat alerts for the whole unit ──────────────────────────────────
+
+  const unitIds = [id, ...siblings.map(s => s.id)]
+  const [{ data: alertData }, { data: thermostatData }] = await Promise.all([
+    adminAny.from("visible_alerts").select("*").in("property_id", unitIds).is("resolved_at", null)
+      .order("opened_at", { ascending: false }).limit(50),
+    adminAny.from("visible_thermostats").select("id, label").in("property_id", unitIds).order("label"),
+  ])
 
   // ── Benchmark computation ─────────────────────────────────────────────────
 
@@ -355,6 +365,8 @@ export default async function PropertyDetailPage({
         tasks={tasks}
         siblings={siblings}
         recentChanges={recentChanges}
+        alerts={(alertData ?? []) as AlertItem[]}
+        thermostats={thermostatData ?? []}
       />
     </>
   )

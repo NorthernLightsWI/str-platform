@@ -3,7 +3,10 @@
 
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createSeamProvider } from "./seam"
-import type { ThermostatProvider } from "./provider"
+import { clampPresets, type PresetClamp, type ThermostatProvider } from "./provider"
+import { limitsOf, minGapOf } from "./limits"
+import { loadClimateConfig } from "./load"
+import { localToUtc } from "./time"
 import { buildPropertyGroups } from "@/lib/property-groups"
 
 const LOOKAHEAD_DAYS = 14
@@ -25,48 +28,11 @@ export type ReconcileResult = {
   property_name  : string
   dry_run        : boolean
   actions        : ReconcileAction[]
+  clamps         : PresetClamp[]
   errors         : string[]
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function parseTime(timeStr: string): { hours: number; minutes: number } {
-  const [h, m] = timeStr.split(":").map(Number)
-  return { hours: h, minutes: m }
-}
-
-/** Build a UTC ISO string from a local date + time + IANA timezone. */
-function localToUtc(dateStr: string, timeStr: string, tz: string): string {
-  const { hours, minutes } = parseTime(timeStr)
-  // Build a string that Intl can resolve in the target TZ, then read back as UTC
-  const localStr = `${dateStr}T${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:00`
-  // Use a trick: format a known UTC instant in the target TZ and binary-search to find the UTC offset.
-  // Simpler: construct the Date using the Temporal-like approach via Date.parse with tz emulation.
-  // We use Intl.DateTimeFormat to find the UTC offset.
-  const dt = new Date(`${localStr}Z`) // Start with naive UTC parse
-  // Find the actual UTC offset for this timezone at this instant
-  const tzOffsetMs = getUtcOffsetMs(dt, tz)
-  const corrected  = new Date(dt.getTime() - tzOffsetMs)
-  return corrected.toISOString()
-}
-
-function getUtcOffsetMs(date: Date, tz: string): number {
-  // Format the UTC date in the target timezone to get the "local time" representation
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone  : tz,
-    year      : "numeric",
-    month     : "2-digit",
-    day       : "2-digit",
-    hour      : "2-digit",
-    minute    : "2-digit",
-    second    : "2-digit",
-    hour12    : false,
-  }).formatToParts(date)
-
-  const get = (type: string) => parseInt(parts.find(p => p.type === type)?.value ?? "0", 10)
-  const localDate = new Date(Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second")))
-  return localDate.getTime() - date.getTime()
-}
 
 /** Merge overlapping date windows. Input must have string arrival/departure (DATE). */
 function mergeWindows(
@@ -94,8 +60,11 @@ function mergeWindows(
 
 // ── Main reconcile ─────────────────────────────────────────────────────────────
 
-export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult[]> {
-  const admin = createAdminClient()
+export async function reconcileAll(
+  forceDryRun = false,
+  deps: { admin?: ReturnType<typeof createAdminClient>; provider?: ThermostatProvider; now?: Date } = {},
+): Promise<ReconcileResult[]> {
+  const admin = deps.admin ?? createAdminClient()
 
   // Load master switch
   const { data: masterRow } = await admin
@@ -128,6 +97,9 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
     .eq("is_active", true)
 
   if (!propData || propData.length === 0) return []
+
+  // Installer limits. Fails closed: without them nothing can be clamped, so nothing is written.
+  const climateConfig = await loadClimateConfig(admin, propData.map((p: any) => p.id))
 
   // Load POI for check-in/check-out times per property
   const { data: poiData } = await (admin as any)
@@ -173,7 +145,7 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
   }
 
   // Date range: today → today + LOOKAHEAD_DAYS
-  const now     = new Date()
+  const now     = deps.now ?? new Date()
   const todayStr = now.toISOString().slice(0, 10)
   const endStr   = new Date(now.getTime() + LOOKAHEAD_DAYS * 86_400_000).toISOString().slice(0, 10)
 
@@ -211,8 +183,8 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
   }
 
   // Build Seam provider if we have an API key
-  let provider: ThermostatProvider | null = null
-  if (apiKey) {
+  let provider: ThermostatProvider | null = deps.provider ?? null
+  if (!provider && apiKey) {
     try { provider = createSeamProvider(apiKey) } catch { /* dry-run still proceeds */ }
   }
 
@@ -233,6 +205,7 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
       property_name: propName,
       dry_run      : isDryRun,
       actions      : [],
+      clamps       : [],
       errors       : [],
     }
 
@@ -246,6 +219,19 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
     }
 
     const windows = mergeWindows(groupBookings)
+
+    const limits       = limitsOf(climateConfig.climateFor(prop.id))
+    const presetParams = {
+      occupied_heat: settings.occupied_heat,
+      occupied_cool: settings.occupied_cool,
+      vacant_heat  : settings.vacant_heat,
+      vacant_cool  : settings.vacant_cool,
+      freeze_floor : settings.freeze_floor,
+      limits,
+      min_gap_f    : minGapOf(climateConfig.settings),
+    }
+    const planned = clampPresets(presetParams)
+    result.clamps = planned.clamps
 
     for (const thermostat of propThermostats) {
       const existing    = schedulesByThermostat.get(thermostat.id) ?? []
@@ -337,6 +323,48 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
         }
       }
 
+      // A schedule activates the "occupied" preset and falls back to "vacant", so the
+      // presets must be clamped on the device before any schedule is created.
+      let presetsReady = false
+      if (result.actions.some(a => a.thermostat_id === thermostat.id && a.type === "create")) {
+        const simulated = isDryRun || !provider
+        let clamps = planned.clamps
+        if (!isDryRun && provider) {
+          try {
+            clamps       = await provider.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams })
+            presetsReady = true
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            result.errors.push(`ensure_presets failed: ${msg}`)
+            await admin.from("sync_log").insert({
+              property_id  : prop.id,
+              sync_type    : "thermostat_write",
+              status       : "error",
+              error_message: msg,
+              metadata     : { action: "ensure_presets", thermostat_id: thermostat.id },
+            })
+          }
+        }
+        if (clamps.length > 0) {
+          result.clamps = clamps
+          await (admin as any).from("thermostat_events").insert({
+            property_id  : prop.id,
+            thermostat_id: thermostat.id,
+            action       : "setpoints_clamped",
+            request      : presetParams,
+            response     : { dry_run: simulated, clamps },
+            source       : "cron",
+          })
+          await admin.from("sync_log").insert({
+            property_id   : prop.id,
+            sync_type     : "thermostat_clamp",
+            status        : "success",
+            records_synced: 0,
+            metadata      : { dry_run: simulated, thermostat_id: thermostat.id, clamps },
+          })
+        }
+      }
+
       // Execute actions (or just log them in dry-run)
       for (const action of result.actions) {
         if (action.thermostat_id !== thermostat.id) continue
@@ -383,13 +411,14 @@ export async function reconcileAll(forceDryRun = false): Promise<ReconcileResult
         // Live execution
         try {
           if (action.type === "create") {
-            if (!provider) continue
+            if (!presetsReady) continue   // error already recorded above
             const seamId = await provider.createSchedule({
               device_id         : thermostat.seam_device_id,
               climate_preset_key: "occupied",
               starts_at         : action.starts_at,
               ends_at           : action.ends_at,
               name              : `Booking ${action.booking_id ?? ""}`,
+              limits,
             })
             await (admin as any).from("thermostat_schedules").insert({
               property_id    : prop.id,

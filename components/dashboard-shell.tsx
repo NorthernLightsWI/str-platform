@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react"
 import { Menu, Eye } from "lucide-react"
 import { Sidebar } from "@/components/sidebar"
+import { AlertsBadge } from "@/components/alerts/alerts-badge"
 
 const PREVIEW_KEY = "fcch_cleaner_preview"
 
@@ -10,9 +11,10 @@ interface DashboardShellProps {
   children  : React.ReactNode
   userName  : string
   role      : string
+  openAlerts: number
 }
 
-export function DashboardShell({ children, userName, role }: DashboardShellProps) {
+export function DashboardShell({ children, userName, role, openAlerts }: DashboardShellProps) {
   const [sidebarOpen,    setSidebarOpen]    = useState(false)
   const [cleanerPreview, setCleanerPreview] = useState(false)
 
@@ -48,6 +50,7 @@ export function DashboardShell({ children, userName, role }: DashboardShellProps
         mobileOpen={sidebarOpen}
         onMobileClose={() => setSidebarOpen(false)}
         cleanerPreview={cleanerPreview}
+        openAlerts={openAlerts}
         onTogglePreview={isAdmin ? togglePreview : undefined}
       />
 
@@ -64,6 +67,7 @@ export function DashboardShell({ children, userName, role }: DashboardShellProps
           <span className="ml-3 text-sm font-semibold text-sidebar-foreground tracking-tight">
             FCCH Platform
           </span>
+          {isAdmin && !cleanerPreview && <AlertsBadge count={openAlerts} className="ml-auto" />}
 
           {/* Mobile preview badge */}
           {cleanerPreview && (

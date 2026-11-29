@@ -1,15 +1,23 @@
 import { Seam } from "seam"
-import type { ThermostatProvider, SeamDevice, DeviceState, CreateScheduleParams } from "./provider"
-
-// Minimum heating set point we will ever send to Seam regardless of what the schedule asks for.
-// Callers also enforce this, but we double-check here so no code path bypasses it.
-const ABSOLUTE_FREEZE_FLOOR_F = 55
+import { assertPresetWithinLimits, toNum, toNumOrNull, type Limits } from "./limits"
+import {
+  clampPresets,
+  pollWithGetState,
+  type ThermostatProvider,
+  type SeamDevice,
+  type DeviceState,
+  type CreateScheduleParams,
+  type EnsurePresetsParams,
+  type PollResult,
+  type PresetClamp,
+} from "./provider"
 
 export class SeamThermostatProvider implements ThermostatProvider {
   private client: Seam
 
-  constructor(apiKey: string) {
-    this.client = new Seam(apiKey)
+  // The client is injectable so clamping can be exercised without any network call.
+  constructor(apiKey: string, client?: Seam) {
+    this.client = client ?? new Seam(apiKey)
   }
 
   async listDevices(): Promise<SeamDevice[]> {
@@ -38,10 +46,37 @@ export class SeamThermostatProvider implements ThermostatProvider {
       heating_set_point_fahrenheit: props?.current_climate_setting?.heating_set_point_fahrenheit ?? null,
       cooling_set_point_fahrenheit: props?.current_climate_setting?.cooling_set_point_fahrenheit ?? null,
       active_climate_preset_key   : props?.current_climate_setting?.climate_preset_key ?? null,
+      indoor_temp_fahrenheit      : toNumOrNull(props?.temperature_fahrenheit),
+      // Seam reports relative humidity as a 0–1 fraction.
+      relative_humidity_pct       : typeof props?.relative_humidity === "number" ? props.relative_humidity * 100 : null,
+      is_heating                  : props?.is_heating ?? null,
+      is_cooling                  : props?.is_cooling ?? null,
     }
   }
 
-  async setPreset(deviceId: string, presetKey: string): Promise<void> {
+  async poll(deviceIds: string[]): Promise<PollResult[]> {
+    return pollWithGetState(this, deviceIds)
+  }
+
+  /** Last gate before a preset reaches a device: its stored setpoints must be inside the limits. */
+  private async checkPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
+    const device  = await this.client.devices.get({ device_id: deviceId })
+    const presets = ((device.properties as any)?.available_climate_presets ?? []) as any[]
+    const preset  = presets.find(p => p.climate_preset_key === presetKey)
+    assertPresetWithinLimits(
+      preset
+        ? {
+            key : presetKey,
+            heat: toNumOrNull(preset.heating_set_point_fahrenheit),
+            cool: toNumOrNull(preset.cooling_set_point_fahrenheit),
+          }
+        : null,
+      limits,
+    )
+  }
+
+  async setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
+    await this.checkPreset(deviceId, presetKey, limits)
     await this.client.thermostats.activateClimatePreset({
       device_id         : deviceId,
       climate_preset_key: presetKey,
@@ -49,6 +84,7 @@ export class SeamThermostatProvider implements ThermostatProvider {
   }
 
   async createSchedule(params: CreateScheduleParams): Promise<string> {
+    await this.checkPreset(params.device_id, params.climate_preset_key, params.limits)
     const schedule = await this.client.thermostats.schedules.create({
       device_id         : params.device_id,
       climate_preset_key: params.climate_preset_key,
@@ -68,46 +104,34 @@ export class SeamThermostatProvider implements ThermostatProvider {
   }
 
   // Ensure both climate presets exist on the device, creating/updating as needed.
-  async ensurePresets(params: {
-    device_id    : string
-    occupied_heat: number
-    occupied_cool: number
-    vacant_heat  : number
-    vacant_cool  : number
-    freeze_floor : number
-  }): Promise<void> {
-    const {
-      device_id,
-      occupied_heat, occupied_cool,
-      vacant_heat,   vacant_cool,
-      freeze_floor,
-    } = params
+  // Setpoints are always clamped to the property's limits, the freeze floor and the
+  // larger of the configured gap and the gap the device itself requires.
+  async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
+    const { device_id } = params
+    const device    = await this.client.devices.get({ device_id })
+    const deviceGap = toNum((device.properties as any)?.min_heating_cooling_delta_fahrenheit, 0)
+    const { occupied, vacant, clamps } = clampPresets({
+      ...params,
+      min_gap_f: Math.max(params.min_gap_f, deviceGap),
+    })
 
-    const enforcedOccHeat  = Math.max(occupied_heat, freeze_floor, ABSOLUTE_FREEZE_FLOOR_F)
-    const enforcedVacHeat  = Math.max(vacant_heat,   freeze_floor, ABSOLUTE_FREEZE_FLOOR_F)
-
-    if (enforcedOccHeat !== occupied_heat || enforcedVacHeat !== vacant_heat) {
-      const floor = Math.max(freeze_floor, ABSOLUTE_FREEZE_FLOOR_F)
-      throw new Error(
-        `Heating set points would violate freeze floor (${floor}°F). ` +
-        `occupied_heat=${occupied_heat}, vacant_heat=${vacant_heat}.`
-      )
+    for (const c of clamps) {
+      console.warn(`[thermostat] clamped ${c.preset} ${c.field} ${c.from}°F → ${c.to}°F (${c.reason}) device=${device_id}`)
     }
 
-    const device = await this.client.devices.get({ device_id })
     const existing: string[] = ((device.properties as any)?.available_climate_presets ?? [])
       .map((p: any) => p.climate_preset_key as string)
 
     const presets = [
       {
         key : "occupied",
-        heat: enforcedOccHeat,
-        cool: occupied_cool,
+        heat: occupied.heat,
+        cool: occupied.cool,
       },
       {
         key : "vacant",
-        heat: enforcedVacHeat,
-        cool: vacant_cool,
+        heat: vacant.heat,
+        cool: vacant.cool,
       },
     ]
 
@@ -132,6 +156,8 @@ export class SeamThermostatProvider implements ThermostatProvider {
       device_id         : device_id,
       climate_preset_key: "vacant",
     })
+
+    return clamps
   }
 }
 

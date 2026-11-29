@@ -14,6 +14,8 @@
 import { Seam } from "seam"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
 
+const limits = { heatMaxF: 72, coolMinF: 68 }
+
 const SEP = "─".repeat(60)
 
 function log(label: string, value: unknown) {
@@ -96,6 +98,8 @@ Then re-run this script.
     vacant_heat  : 58,
     vacant_cool  : 82,
     freeze_floor : 55,
+    limits,
+    min_gap_f    : 3,
   })
   console.log("ensurePresets() completed without error.")
 
@@ -106,7 +110,7 @@ Then re-run this script.
 
   // ── 5. Activate vacant preset ────────────────────────────────────────────────
   console.log(`\n${SEP}\nStep 4 — Activate 'vacant' preset\n${SEP}`)
-  await provider.setPreset(deviceId, "vacant")
+  await provider.setPreset(deviceId, "vacant", limits)
   console.log("setPreset('vacant') completed.")
 
   const afterActivate = await provider.getState(deviceId)
@@ -123,6 +127,7 @@ Then re-run this script.
     starts_at         : startsAt,
     ends_at           : endsAt,
     name              : "Sandbox test schedule",
+    limits,
   })
   log("Created schedule", { seamScheduleId, startsAt, endsAt })
 

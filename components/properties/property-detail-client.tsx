@@ -11,6 +11,7 @@ import {
 import { cn } from "@/lib/utils"
 import { healthColor, type HealthScore } from "@/lib/health-score"
 import { createTask, updateTaskStatus, deleteTask } from "@/app/actions/tasks"
+import { AlertList, type AlertItem } from "@/components/alerts/alert-list"
 import { CHANGE_TYPE_LABELS } from "@/lib/change-impact"
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -732,6 +733,8 @@ export function PropertyDetailClient({
   tasks: initialTasks,
   siblings      = [],
   recentChanges = [],
+  alerts        = [],
+  thermostats   = [],
 }: {
   property       : PropertyDetail
   healthScore    : HealthScore
@@ -741,6 +744,8 @@ export function PropertyDetailClient({
   tasks          : TaskItem[]
   siblings      ?: SiblingItem[]
   recentChanges ?: RecentChangeItem[]
+  alerts        ?: AlertItem[]
+  thermostats   ?: { id: string; label: string }[]
 }) {
   const router = useRouter()
   const [modal,         setModal]         = useState<ModalState>(CLOSED_MODAL)
@@ -830,6 +835,21 @@ export function PropertyDetailClient({
       </div>
 
       {/* Sections */}
+      {(thermostats.length > 0 || alerts.length > 0) && (
+        <section className="rounded-xl border border-border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
+            <h2 className="text-sm font-semibold text-foreground">Alerts ({alerts.length})</h2>
+            <div className="flex flex-wrap gap-3 text-xs">
+              {thermostats.map(t => (
+                <Link key={t.id} href={`/thermostats/${t.id}`} className="text-muted-foreground hover:text-foreground hover:underline">
+                  {t.label} readings
+                </Link>
+              ))}
+            </div>
+          </div>
+          <AlertList alerts={alerts} empty="No open alerts." />
+        </section>
+      )}
       <HealthSection hs={healthScore} />
       <RevenueSection rev={revenueData} />
       <RecsSection recs={recommendations} onCreateTask={openModalForRec} />

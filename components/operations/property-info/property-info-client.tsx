@@ -19,6 +19,7 @@ import {
   markRecurringComplete,
   deleteRecurringItem,
 } from "@/app/actions/property-info"
+import { ClimateSection, type PropertyClimate } from "./climate-section"
 import { compressImage, uploadPropertyPhoto } from "@/lib/image-upload"
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -82,6 +83,7 @@ export type PropertyItemFull = {
   info        : PropertyInfo | null
   vendors     : VendorContact[]
   recurring   : RecurringItem[]
+  climate     : PropertyClimate
   changelog   : ChangelogEntry[]
 }
 
@@ -1184,6 +1186,7 @@ function DetailPanel({
       <AccessEntrySection      property={property} canEdit={canEdit} />
       <VendorContactsSection   property={property} canEdit={canEdit} />
       <TrashSection            property={property} canEdit={canEdit} />
+      <ClimateSection propertyId={property.id} data={property.climate} canEdit={canEdit} />
       <FurnaceFilterSection    property={property} canEdit={canEdit} />
       <RecurringMaintenanceSection property={property} canEdit={canEdit} />
 

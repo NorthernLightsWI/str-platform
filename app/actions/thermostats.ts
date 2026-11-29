@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createSeamProvider } from "@/lib/thermostat/seam"
 import { reconcileAll } from "@/lib/thermostat/reconcile"
+import { FREEZE_FLOOR_F, guardSettingEntry } from "@/lib/thermostat/limits"
 import type { SeamDevice } from "@/lib/thermostat/provider"
 
 async function requireAdmin() {
@@ -31,6 +32,8 @@ export async function saveSeamSettings(entries: Record<string, string>) {
     await requireAdmin()
     const admin = createAdminClient()
     for (const [key, value] of Object.entries(entries)) {
+      const guard = guardSettingEntry(key, value)
+      if (guard) return { error: guard }
       const { error } = await admin
         .from("app_settings")
         .upsert({ key, value: value || null }, { onConflict: "key" })
@@ -120,14 +123,16 @@ export async function saveThermostatPropertySettings(settings: {
   try {
     await requireAdmin()
 
+    const temps = [settings.occupied_heat, settings.occupied_cool, settings.vacant_heat, settings.vacant_cool, settings.freeze_floor]
+    if (!temps.every(Number.isFinite)) return { error: "Temperatures must be numbers" }
     if (settings.occupied_heat < settings.freeze_floor) {
       return { error: `occupied_heat (${settings.occupied_heat}°F) is below freeze_floor (${settings.freeze_floor}°F)` }
     }
     if (settings.vacant_heat < settings.freeze_floor) {
       return { error: `vacant_heat (${settings.vacant_heat}°F) is below freeze_floor (${settings.freeze_floor}°F)` }
     }
-    if (settings.freeze_floor < 55) {
-      return { error: "freeze_floor cannot be set below 55°F" }
+    if (settings.freeze_floor < FREEZE_FLOOR_F) {
+      return { error: `freeze_floor cannot be set below ${FREEZE_FLOOR_F}°F` }
     }
 
     const admin = createAdminClient()

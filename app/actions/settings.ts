@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache"
 import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { guardSettingEntry } from "@/lib/thermostat/limits"
 import { runOwnerRezSync }   from "@/lib/sync/ownerrez"
 import { runReviewsSync }    from "@/lib/sync/reviews"
 import { runAmenitiesSync }  from "@/lib/sync/amenities"
@@ -31,6 +32,8 @@ async function requireAdmin() {
 export async function saveSetting(key: string, value: string) {
   try {
     await requireAdmin()
+    const guard = guardSettingEntry(key, value)
+    if (guard) return { error: guard }
     const admin = createAdminClient()
     const { error } = await admin
       .from("app_settings")
@@ -48,6 +51,8 @@ export async function saveSettings(entries: Record<string, string>) {
     await requireAdmin()
     const admin = createAdminClient()
     for (const [key, value] of Object.entries(entries)) {
+      const guard = guardSettingEntry(key, value)
+      if (guard) return { error: guard }
       const { error } = await admin
         .from("app_settings")
         .upsert({ key, value: value || null }, { onConflict: "key" })

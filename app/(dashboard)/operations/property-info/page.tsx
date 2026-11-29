@@ -8,6 +8,8 @@ import {
   type ChangelogEntry,
 } from "@/components/operations/property-info/property-info-client"
 
+import { effectiveClimate, LIMIT_FIELDS, LIMIT_KEYS, toNumOrNull, type SettingsMap } from "@/lib/thermostat/limits"
+
 export default async function PropertyInfoPage() {
   const supabase = await createClient()
   const admin    = createAdminClient()
@@ -21,6 +23,8 @@ export default async function PropertyInfoPage() {
     { data: vendorData },
     { data: recurringData },
     { data: changelogData },
+    { data: climateData },
+    { data: settingsData },
   ] = await Promise.all([
     supabase
       .from("profiles")
@@ -53,6 +57,13 @@ export default async function PropertyInfoPage() {
       .select("*")
       .order("created_at", { ascending: false })
       .limit(100),
+
+    // Separate query: before the migration is applied only this card falls back to defaults.
+    (admin as any)
+      .from("visible_properties")
+      .select(["id", "latitude", "longitude", ...LIMIT_KEYS].join(", ")),
+
+    admin.from("app_settings").select("key, value").in("key", Object.values(LIMIT_FIELDS).map(f => f.setting)),
   ])
 
   const role    = profile?.role ?? "admin"
@@ -63,6 +74,9 @@ export default async function PropertyInfoPage() {
   const recurring  = ((recurringData as any[] | null) ?? []) as RecurringItem[]
   const changelog  = ((changelogData as any[] | null) ?? []) as ChangelogEntry[]
 
+  const climateById = new Map<string, any>((climateData ?? []).map((c: any) => [c.id, c]))
+  const settings: SettingsMap = Object.fromEntries((settingsData ?? []).map(s => [s.key, s.value]))
+
   const properties: PropertyItemFull[] = (propData ?? []).map((p: any) => ({
     id          : p.id,
     name        : p.internal_name || p.external_name,
@@ -72,6 +86,11 @@ export default async function PropertyInfoPage() {
     info        : (infoMap.get(p.id) ?? null) as PropertyItemFull["info"],
     vendors     : vendors.filter(v => v.property_id === p.id),
     recurring   : recurring.filter(r => r.property_id === p.id),
+    climate     : {
+      latitude : toNumOrNull(climateById.get(p.id)?.latitude),
+      longitude: toNumOrNull(climateById.get(p.id)?.longitude),
+      climate  : effectiveClimate(settings, climateById.get(p.id)),
+    },
     changelog   : changelog.filter(c => c.property_id === p.id),
   }))
 

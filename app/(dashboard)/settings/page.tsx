@@ -29,6 +29,10 @@ import {
   type ThermostatPropertyRow,
 } from "@/components/settings/thermostats-tab"
 
+import type { ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
+import { LIMIT_FIELDS, LIMIT_KEYS, MIN_GAP_SETTING, type SettingsMap } from "@/lib/thermostat/limits"
+import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
+
 function parseSettingValue(raw: unknown): string {
   if (typeof raw === "string") return raw
   if (raw === null || raw === undefined) return ""
@@ -52,6 +56,7 @@ export default async function SettingsPage() {
     { data: settingsData }, { data: usersData }, { data: logData },
     { data: propData }, { data: plPropData }, { data: benchPropData }, { data: comp90Data },
     { data: thermostatDeviceData }, { data: thermostatSettingsData }, { data: thermostatEventData },
+    { data: climateData },
   ] = await Promise.all([
     admin.from("app_settings").select("key, value"),
     admin.from("profiles").select("id, email, full_name, role, created_at").order("created_at"),
@@ -63,6 +68,7 @@ export default async function SettingsPage() {
     (admin as any).from("visible_thermostats").select("*").order("created_at"),
     (admin as any).from("visible_thermostat_settings").select("*"),
     (admin as any).from("visible_thermostat_events").select("*").order("occurred_at", { ascending: false }).limit(50),
+    (admin as any).from("visible_properties").select(["id", ...LIMIT_KEYS].join(", ")).eq("is_active", true),
   ])
 
   const rawSettings: Record<string, string> = {}
@@ -276,6 +282,21 @@ export default async function SettingsPage() {
     source       : e.source,
   }))
 
+  // Only the keys these cards edit reach the browser; the webhook secret never does.
+  const alertSettingKeys = new Set([
+    ...Object.values(LIMIT_FIELDS).map(f => f.setting),
+    ...Object.values(THRESHOLD_FIELDS).map(f => f.setting),
+    MIN_GAP_SETTING, "alerts_notifications_enabled", "alerts_email",
+    "alerts_quiet_hours_start", "alerts_quiet_hours_end", "thermostat_polling_enabled",
+  ])
+  const alertSettings: SettingsMap = Object.fromEntries(
+    (settingsData ?? []).filter(s => alertSettingKeys.has(s.key)).map(s => [s.key, s.value]),
+  )
+  const overridesById = new Map<string, any>((climateData ?? []).map((c: any) => [c.id, c]))
+  const climateProperties: ClimatePropertyRow[] = thermostatVisibleProps.map(p => ({
+    id: p.id, name: p.name, overrides: overridesById.get(p.id) ?? {},
+  }))
+
   const thermostatProps: ThermostatTabProps & { initialApiKey: string } = {
     workspaceMode    : rawSettings.seam_workspace_mode         ?? "sandbox",
     masterEnabled    : rawSettings.thermostat_automation_enabled === "true",
@@ -284,6 +305,9 @@ export default async function SettingsPage() {
     initialDevices   : thermostatDevices,
     initialSettings  : thermostatSettings,
     initialEvents    : thermostatEvents,
+    alertSettings,
+    climateProperties,
+    webhookSecretSet : !!rawSettings.seam_webhook_secret,
   }
 
   return (

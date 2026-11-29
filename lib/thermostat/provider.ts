@@ -1,5 +1,7 @@
 // Vendor-neutral thermostat adapter interface.
-// All reconcile logic talks only to this — swap the implementation by changing the factory.
+// All reconcile and polling logic talks only to this — swap the implementation by changing the factory.
+
+import { clampSetpoints, type ClampRecord, type Limits } from "./limits"
 
 export interface SeamDevice {
   seam_device_id: string
@@ -16,7 +18,15 @@ export interface DeviceState {
   heating_set_point_fahrenheit: number | null
   cooling_set_point_fahrenheit: number | null
   active_climate_preset_key   : string | null
+  indoor_temp_fahrenheit      : number | null
+  relative_humidity_pct       : number | null   // 0–100
+  is_heating                  : boolean | null
+  is_cooling                  : boolean | null
 }
+
+export type PollResult =
+  | { seam_device_id: string; ok: true;  state: DeviceState }
+  | { seam_device_id: string; ok: false; error: string }
 
 export interface CreateScheduleParams {
   device_id         : string
@@ -24,12 +34,62 @@ export interface CreateScheduleParams {
   starts_at         : string   // ISO 8601
   ends_at           : string   // ISO 8601
   name             ?: string
+  limits            : Limits   // the preset's setpoints are checked against these before writing
 }
+
+export interface EnsurePresetsParams {
+  device_id    : string
+  occupied_heat: number
+  occupied_cool: number
+  vacant_heat  : number
+  vacant_cool  : number
+  freeze_floor : number
+  limits       : Limits
+  min_gap_f    : number
+}
+
+export type PresetClamp = ClampRecord & { preset: "occupied" | "vacant" }
 
 export interface ThermostatProvider {
   listDevices(): Promise<SeamDevice[]>
   getState(deviceId: string): Promise<DeviceState>
-  setPreset(deviceId: string, presetKey: string): Promise<void>
+  /** Read-only. One failing device does not fail the others. */
+  poll(deviceIds: string[]): Promise<PollResult[]>
+  /** Writes the occupied/vacant presets, always clamped to limits. Returns what was clamped. */
+  ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
+  setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
   createSchedule(params: CreateScheduleParams): Promise<string>   // returns seam_schedule_id
   deleteSchedule(seamScheduleId: string): Promise<void>
+}
+
+/** The one place preset setpoints are computed, shared by every provider and by reconcile. */
+export function clampPresets(p: Omit<EnsurePresetsParams, "device_id">) {
+  const opts     = { minGapF: p.min_gap_f, freezeFloorF: p.freeze_floor }
+  const occupied = clampSetpoints({ heat: p.occupied_heat, cool: p.occupied_cool }, p.limits, opts)
+  const vacant   = clampSetpoints({ heat: p.vacant_heat,   cool: p.vacant_cool   }, p.limits, opts)
+  const clamps: PresetClamp[] = [
+    ...occupied.clamps.map(c => ({ ...c, preset: "occupied" as const })),
+    ...vacant.clamps.map(c => ({ ...c, preset: "vacant" as const })),
+  ]
+  return {
+    occupied: { heat: occupied.heat, cool: occupied.cool },
+    vacant  : { heat: vacant.heat,   cool: vacant.cool },
+    clamps,
+  }
+}
+
+/** Sequential poll built on getState; used by both providers. */
+export async function pollWithGetState(
+  provider : Pick<ThermostatProvider, "getState">,
+  deviceIds: string[],
+): Promise<PollResult[]> {
+  const out: PollResult[] = []
+  for (const id of deviceIds) {
+    try {
+      out.push({ seam_device_id: id, ok: true, state: await provider.getState(id) })
+    } catch (e) {
+      out.push({ seam_device_id: id, ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+  return out
 }

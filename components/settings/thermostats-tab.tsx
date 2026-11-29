@@ -12,6 +12,9 @@ import {
   previewThermostatReconcile,
   getThermostatEvents,
 } from "@/app/actions/thermostats"
+import Link from "next/link"
+import { AlertSettingsCard, ClimateLimitsCard, type ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
+import type { SettingsMap } from "@/lib/thermostat/limits"
 import type { SeamDevice } from "@/lib/thermostat/provider"
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -61,6 +64,9 @@ export type ThermostatTabProps = {
   initialDevices        : ThermostatDeviceRow[]
   initialSettings       : ThermostatSettingsRow[]
   initialEvents         : ThermostatEventRow[]
+  alertSettings         : SettingsMap
+  climateProperties     : ClimatePropertyRow[]
+  webhookSecretSet      : boolean
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -319,7 +325,7 @@ function DevicesCard({
             return (
               <div key={d.id} className="flex items-center justify-between rounded-lg border border-border p-3 text-sm">
                 <div>
-                  <p className="font-medium text-foreground">{d.label}</p>
+                  <Link href={`/thermostats/${d.id}`} className="font-medium text-foreground hover:underline">{d.label}</Link>
                   <p className="text-xs text-muted-foreground">{prop?.name ?? d.property_id} · <code className="text-[10px]">{d.seam_device_id}</code></p>
                 </div>
                 <button onClick={() => handleUnassign(d.id)} disabled={pending}
@@ -562,6 +568,11 @@ function PreviewCard() {
                   </tbody>
                 </table>
               )}
+              {r.clamps.map((c, i) => (
+                <p key={`clamp-${i}`} className="mt-1 text-xs text-amber-600">
+                  Clamped {c.preset} {c.field} {c.from}°F → {c.to}°F ({c.reason.replace(/_/g, " ")})
+                </p>
+              ))}
               {r.errors.length > 0 && r.errors.map((e, i) => (
                 <p key={i} className="mt-1 text-xs text-red-400">{e}</p>
               ))}
@@ -641,6 +652,9 @@ export function ThermostatsTab({
   initialDevices,
   initialSettings,
   initialEvents,
+  alertSettings,
+  climateProperties,
+  webhookSecretSet,
 }: ThermostatTabProps & { initialApiKey: string }) {
   return (
     <div className="space-y-4">
@@ -661,6 +675,10 @@ export function ThermostatsTab({
         properties={initialProperties}
         initialSettings={initialSettings}
       />
+
+      <ClimateLimitsCard properties={climateProperties} settings={alertSettings} />
+
+      <AlertSettingsCard settings={alertSettings} webhookSecretSet={webhookSecretSet} />
 
       <PreviewCard />
 

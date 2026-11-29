@@ -32,6 +32,7 @@ import {
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { logout } from "@/app/actions/auth"
+import { AlertsBadge } from "@/components/alerts/alerts-badge"
 
 type NavItem = {
   label : string
@@ -121,6 +122,7 @@ interface SidebarProps {
   mobileOpen?      : boolean
   onMobileClose?   : () => void
   cleanerPreview?  : boolean
+  openAlerts?      : number
   onTogglePreview? : () => void
 }
 
@@ -130,6 +132,7 @@ export function Sidebar({
   mobileOpen      = false,
   onMobileClose,
   cleanerPreview  = false,
+  openAlerts      = 0,
   onTogglePreview,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false)
@@ -161,6 +164,7 @@ export function Sidebar({
             FCCH Platform
           </span>
         )}
+        {!collapsed && isAdmin && !cleanerPreview && <AlertsBadge count={openAlerts} className="ml-auto" />}
         <button
           onClick={() => setCollapsed((c) => !c)}
           className="flex size-7 shrink-0 items-center justify-center rounded-md text-sidebar-foreground/50 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
