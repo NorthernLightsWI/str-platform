@@ -238,7 +238,7 @@ function GlobalSettingsCard({
             const r = await saveSeamSettings({
               seam_api_key                : apiKey,
               seam_workspace_mode         : workspaceMode,
-              thermostat_automation_enabled: String(masterEnabled),
+              thermostat_automation_enabled: masterEnabled,
             })
             setResult(r.error ? r : { ok: true, message: "Saved" })
           })}

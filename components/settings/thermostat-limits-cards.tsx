@@ -166,7 +166,7 @@ export function AlertSettingsCard({ settings, webhookSecretSet }: { settings: Se
           <input type="checkbox" checked={poll} onChange={e => setPoll(e.target.checked)} />
           Allow the poll route to read devices from Seam (off by default)
         </label>
-        <p className="text-xs text-muted-foreground">Guest thermostat changes are logged only. The app never reverts them.</p>
+        <p className="text-xs text-muted-foreground">Guest thermostat changes are logged only. The app never reverts them. Critical freeze and system-off emails ignore quiet hours.</p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-3">

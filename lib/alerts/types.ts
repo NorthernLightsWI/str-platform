@@ -156,7 +156,7 @@ export type Thresholds = {
 export const THRESHOLD_FIELDS: Record<keyof Thresholds, {
   setting: string; fallback: number; min: number; max: number; label: string; unit: string
 }> = {
-  occupiedLeadHours       : { setting: "alert_occupied_lead_hours",        fallback: 3,   min: 0,  max: 24,   label: "Occupied before check-in",      unit: "hours" },
+  occupiedLeadHours       : { setting: "alert_occupied_lead_hours",        fallback: 3,   min: 0,  max: 24,   label: "System off: occupied before check-in",      unit: "hours" },
   staleMinutes            : { setting: "alert_reading_stale_minutes",      fallback: 120, min: 10, max: 1440, label: "Reading goes stale after",      unit: "min" },
   outOfBandMinutes        : { setting: "alert_out_of_band_minutes",        fallback: 20,  min: 0,  max: 1440, label: "Out of band after",             unit: "min" },
   systemOffMinutes        : { setting: "alert_system_off_minutes",         fallback: 30,  min: 0,  max: 1440, label: "System off after",              unit: "min" },

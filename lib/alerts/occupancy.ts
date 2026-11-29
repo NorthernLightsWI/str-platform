@@ -1,4 +1,4 @@
-// Occupancy for alerting: an active booking, or check-in within the lead time.
+// Occupancy for alerting: an active booking, or check-in within the lead time (0 = active only).
 // Intervals are half-open: occupied from (check-in - lead) up to, not including, check-out.
 
 import { localToUtc } from "@/lib/thermostat/time"

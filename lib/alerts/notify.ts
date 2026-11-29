@@ -34,8 +34,11 @@ export function recipientOf(settings: SettingsMap): string {
   return ""
 }
 
+/** Critical alerts of these types can mean burst pipes, so they are emailed at any hour. */
+const IGNORES_QUIET_HOURS = new Set<string>(["freeze_risk", "system_off"] satisfies ThermostatAlertType[])
+
 export function decideNotification(
-  alert   : Pick<OpenAlert, "severity" | "notified_at" | "acknowledged_at">,
+  alert   : Pick<OpenAlert, "type" | "severity" | "notified_at" | "acknowledged_at">,
   settings: SettingsMap,
   now     : Date,
 ): NotifyDecision {
@@ -44,7 +47,7 @@ export function decideNotification(
   if (alert.notified_at) return "already_sent"
   if (alert.acknowledged_at) return "acknowledged"
   if (!recipientOf(settings)) return "no_recipient"
-  if (inQuietHours(settings, now)) return "quiet_hours"   // re-checked on the next evaluation
+  if (!IGNORES_QUIET_HOURS.has(alert.type) && inQuietHours(settings, now)) return "quiet_hours"   // re-checked on the next evaluation
   return "send"
 }
 

@@ -8,6 +8,7 @@ import http from "http"
 import https from "https"
 import { Webhook } from "svix"
 import { SeamWebhook } from "seam"
+import { isAutomationEnabled, writeAppSettings } from "../lib/app-settings"
 import { evaluateAlerts } from "../lib/alerts/engine"
 import { decideNotification, inQuietHours } from "../lib/alerts/notify"
 import { ALERT_TYPES } from "../lib/alerts/types"
@@ -48,7 +49,7 @@ function check(area: string, scenario: string, expected: unknown, actual: unknow
 // ── World builder ────────────────────────────────────────────────────────────
 type Sample = {
   ago: number; indoor?: number | null; heat?: number | null; cool?: number | null
-  mode?: string; online?: boolean; outdoor?: number | null
+  mode?: string; online?: boolean; outdoor?: number | null; cooling?: boolean
 }
 /** Minutes relative to now: checkInAgo > 0 means already checked in. */
 type StaySpec = { checkInAgo: number; checkOutIn?: number }
@@ -103,6 +104,7 @@ async function feed(w: World, thermostatId: string, samples: Sample[]) {
       heating_set_point_fahrenheit: s.heat   === undefined ? 68 : s.heat,
       cooling_set_point_fahrenheit: s.cool   === undefined ? 74 : s.cool,
       hvac_mode_setting           : s.mode ?? "heat_cool",
+      is_cooling                  : s.cooling ?? false,
     }
     w.provider.setDevice(`dev-${thermostatId}`, patch)
     const only = {
@@ -177,14 +179,36 @@ async function rules() {
   await rule(oob, "vacant cool 86 for 20 min",   "warning", { samples: steady(20, { heat: 60, cool: 86 }) })
   await rule(oob, "heat 54.9 under freeze floor, immediate", "warning", { samples: [{ ago: 0, heat: 54.9 }] })
   await rule(oob, "heat 55 = freeze floor (vacant)", "none", { samples: steady(60, { heat: 55 }) })
-  await rule(oob, "58 all day, occupied band began 19 min ago", "none",    { stay: { checkInAgo: -161 }, samples: steady(300, { heat: 58 }) })
-  await rule(oob, "58 all day, occupied band began 20 min ago", "warning", { stay: { checkInAgo: -160 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, 1 min before check-in (vacant band)", "none", { stay: { checkInAgo: -1 },  samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, 2 h before check-in (vacant band)",   "none", { stay: { checkInAgo: -120 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, checked in 19 min ago", "none",    { stay: { checkInAgo: 19 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, checked in 20 min ago", "warning", { stay: { checkInAgo: 20 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, 1 min before check-out", "warning", { stay: { checkInAgo: 1440, checkOutIn: 1 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "58 all day, at check-out (vacant band)", "none", { stay: { checkInAgo: 1440, checkOutIn: 0 }, samples: steady(300, { heat: 58 }) })
+  await rule(oob, "cool 86 two hours before check-in (vacant band applies)", "warning", { stay: { checkInAgo: -120 }, samples: steady(60, { heat: 60, cool: 86 }) })
+
+  // only the setpoint the mode is acting on (occupied band 64/78, 60 min)
+  for (const [mode, heat, cool, expected] of [
+    ["heat",      63, 74, "warning"], ["heat",      68, 85, "none"],
+    ["cool",      68, 79, "warning"], ["cool",      50, 74, "none"],
+    ["heat_cool", 63, 74, "warning"], ["heat_cool", 68, 79, "warning"],
+    ["auto",      63, 74, "warning"], ["auto",      68, 79, "warning"],
+    ["off",       50, 90, "none"],    ["heat",      54, 74, "warning"],
+  ] as [string, number, number, string][]) {
+    await rule(oob, `mode ${mode}, ${heat}/${cool}`, expected, { stay: OCC, samples: steady(60, { mode, heat, cool }) })
+  }
+  await rule(oob, "cool 85 in heat mode, switched to heat_cool 10 min ago", "none", {
+    stay: OCC, samples: [...steady(60, { mode: "heat", cool: 85 }).filter(s => s.ago > 10), ...steady(10, { cool: 85 })] })
+  for (const mode of ["heat", "cool", "heat_cool", "auto", "off"]) {
+    await rule("limit_breach", `mode ${mode}: heat 73 still checked`, "warning", { samples: [{ ago: 0, mode, heat: 73, cool: 76 }] })
+    await rule("limit_breach", `mode ${mode}: cool 67 still checked`, "warning", { samples: [{ ago: 0, mode, heat: 60, cool: 67 }] })
+  }
   await rule(oob, "back in band before 20 min",  "none",    { stay: OCC, samples: [{ ago: 25, heat: 63 }, { ago: 10, heat: 66 }, { ago: 0, heat: 66 }] })
 
   // occupied vs vacant boundary, read from the band recorded in alert details
   for (const [name, stay, band] of [
-    ["check-in in 3h00",         { checkInAgo: -180 },                 "occupied"],
-    ["check-in in 3h01",         { checkInAgo: -181 },                 "vacant"],
+    ["check-in in 3h00",         { checkInAgo: -180 },                 "vacant"],
+    ["1 min before check-in",    { checkInAgo: -1 },                   "vacant"],
     ["check-in right now",       { checkInAgo: 0 },                    "occupied"],
     ["check-out right now",      { checkInAgo: 1440, checkOutIn: 0 },  "vacant"],
     ["1 min before check-out",   { checkInAgo: 1440, checkOutIn: 1 },  "occupied"],
@@ -198,6 +222,9 @@ async function rules() {
   const off = "system_off"
   await rule(off, "occupied, off 29 min",                   "none",     { stay: OCC, samples: steady(29, { mode: "off" }) })
   await rule(off, "occupied, off 30 min",                   "warning",  { stay: OCC, samples: steady(30, { mode: "off" }) })
+  await rule(off, "check-in in 2h31 (3 h lead: 29 min)",  "none",     { stay: { checkInAgo: -151 }, samples: steady(120, { mode: "off" }) })
+  await rule(off, "check-in in 2h30 (3 h lead: 30 min)",  "warning",  { stay: { checkInAgo: -150 }, samples: steady(120, { mode: "off" }) })
+  await rule(off, "check-in in 3h01, warm outside",       "none",     { stay: { checkInAgo: -181 }, samples: steady(120, { mode: "off" }) })
   await rule(off, "vacant, 49.9°F outside, off 30 min",     "warning",  { outdoor: 49.9, samples: steady(30, { mode: "off" }) })
   await rule(off, "vacant, 50°F outside, off 60 min",       "none",     { outdoor: 50, samples: steady(60, { mode: "off" }) })
   await rule(off, "vacant, outdoor unknown (skips)",        "none",     { outdoor: null, samples: steady(60, { mode: "off" }) })
@@ -256,11 +283,20 @@ async function rules() {
   await rule(fd, "5.9°F in 60 min", "none",    { samples: [{ ago: 60, indoor: 70 }, { ago: 0, indoor: 64.1 }] })
   await rule(fd, "6°F in 61 min",   "none",    { samples: [{ ago: 61, indoor: 70 }, { ago: 30, indoor: 67 }, { ago: 0, indoor: 64 }] })
 
+  const falling = (s: Partial<Sample>): Sample[] => [{ ago: 60, indoor: 78, ...s }, { ago: 30, indoor: 75, ...s }, { ago: 0, indoor: 71, ...s }]
+  await rule(fd, "7°F, is_cooling true (heat_cool)", "none",    { samples: falling({ cooling: true }) })
+  await rule(fd, "7°F, mode cool, idle",             "none",    { samples: falling({ mode: "cool" }) })
+  await rule(fd, "7°F, AC cycle ended before now",   "none",    { samples: falling({}).map(s => ({ ...s, cooling: s.ago === 30 })) })
+  await rule(fd, "7°F, cooling only before the peak", "warning", { samples: [{ ago: 90, indoor: 77, cooling: true }, ...falling({})] })
+  await rule(fd, "7°F, mode heat",                   "warning", { samples: falling({ mode: "heat" }) })
+  await rule(fd, "7°F, mode off",                    "warning", { samples: falling({ mode: "off" }) })
+
   // vacant_drift (vacant heat 58)
   const vd = "vacant_drift"
   await rule(vd, "3°F below (55)",          "none",    { settings: {}, samples: [{ ago: 0, heat: 58, cool: 82, indoor: 55 }] })
   await rule(vd, "3.1°F below (54.9)",      "warning", { settings: {}, samples: [{ ago: 0, heat: 58, cool: 82, indoor: 54.9 }] })
   await rule(vd, "occupied, 10°F below",    "none",    { stay: OCC, settings: {}, samples: [{ ago: 0, heat: 58, cool: 82, indoor: 48 }] })
+  await rule(vd, "2 h before check-in still counts as vacant", "warning", { stay: { checkInAgo: -120 }, settings: {}, samples: [{ ago: 0, heat: 58, cool: 82, indoor: 54.9 }] })
   await rule(vd, "no settings: device setpoint 60, indoor 56", "warning", { samples: [{ ago: 0, heat: 60, indoor: 56 }] })
 
   // device_offline
@@ -335,6 +371,12 @@ async function lifecycle() {
   check("lifecycle", "auto-resolves when warm again", "none", sev(w, "freeze_risk"))
   await push(140, { indoor: 48 }); await evaluate(w, 60, later(140))
   check("lifecycle", "reopens as a new alert", 2, w.db.rows("alerts").filter(a => a.type === "freeze_risk").length)
+
+  const w4 = newWorld(); addProperty(w4, "p1"); addThermostat(w4, "t1", "p1"); addStay(w4, "p1", OCC)
+  await feed(w4, "t1", steady(30, { heat: 63 })); await evaluate(w4)
+  check("lifecycle", "out-of-band alert is open", "warning", sev(w4, "setpoint_out_of_band"))
+  await feed(w4, "t1", [{ ago: -5, mode: "off", heat: 63 }]); await evaluate(w4, 60, later(5))
+  check("lifecycle", "out-of-band alert clears when mode goes off", "none", sev(w4, "setpoint_out_of_band"))
 
   const w2 = newWorld(); addProperty(w2, "p1"); addThermostat(w2, "t1", "p1")
   await feed(w2, "t1", steady(30, { mode: "off", outdoor: 20 })); await evaluate(w2, 20); await evaluate(w2, null)
@@ -436,6 +478,29 @@ async function clamping() {
   }
 }
 
+async function masterSwitch() {
+  const run = async (stored: unknown, viaSave: boolean) => {
+    const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1")
+    addStay(w, "p1", { checkInAgo: -1440, checkOutIn: 3 * 1440 })
+    setting(w, "thermostat_automation_enabled", false)
+    // Same writer the Settings page's server action uses.
+    if (viaSave) await writeAppSettings(w.admin, { seam_api_key: "", seam_workspace_mode: "sandbox", thermostat_automation_enabled: stored as boolean })
+    else setting(w, "thermostat_automation_enabled", stored)
+    const value = w.db.rows("app_settings").find(s => s.key === "thermostat_automation_enabled")!.value
+    await reconcileAll(false, { admin: w.admin, provider: w.provider, now: NOW })
+    return `${typeof value} ${value}, page ${isAutomationEnabled(value) ? "on" : "off"}, ${w.provider.writes.length} writes`
+  }
+  check("master switch", "saved on from Settings", "boolean true, page on, 2 writes", await run(true, true))
+  check("master switch", "saved off from Settings", "boolean false, page off, 0 writes", await run(false, true))
+  check("master switch", 'string "true" is saved as a boolean', "boolean true, page on, 2 writes", await run("true", true))
+  check("master switch", 'string "false" is saved as a boolean', "boolean false, page off, 0 writes", await run("false", true))
+  check("master switch", "nonsense value saves as off", "boolean false, page off, 0 writes", await run("yes", true))
+  check("master switch", 'leftover "true" string in the DB stays off', "string true, page off, 0 writes", await run("true", false))
+  const w = newWorld()
+  const bad = await writeAppSettings(w.admin, { report_email: "a@b.c", thermostat_vacant_min_heat_f: "40" })
+  check("master switch", "a rejected save writes nothing at all", "rejected, 0 rows", `${bad.error ? "rejected" : "saved"}, ${w.db.rows("app_settings").filter(s => s.key === "report_email").length} rows`)
+}
+
 function freezeFloor() {
   check("freeze floor", "override 40 read back as", 55, effectiveClimate({}, { vacant_min_heat_f: 40 }).vacant_min_heat_f.value)
   check("freeze floor", "default 40 read back as", 55, effectiveClimate({ thermostat_vacant_min_heat_f: 40 }, {}).vacant_min_heat_f.value)
@@ -505,14 +570,22 @@ async function weather() {
 
 async function notifications() {
   const on   = { alerts_notifications_enabled: true, alerts_email: "ops@example.com", alerts_quiet_hours_start: "22:00", alerts_quiet_hours_end: "07:00" }
-  const crit = { severity: "critical" as const, notified_at: null, acknowledged_at: null }
+  const crit = { type: "device_offline", severity: "critical" as const, notified_at: null, acknowledged_at: null }
   const ct   = (hhmm: string) => new Date(localToUtc("2026-01-15", hhmm, "America/Chicago"))
   check("notify", "default settings", "disabled", decideNotification(crit, {}, NOW))
   check("notify", "critical, enabled, noon", "send", decideNotification(crit, on, NOW))
   check("notify", "warning", "not_critical", decideNotification({ ...crit, severity: "warning" }, on, NOW))
   check("notify", "info (schedule_drift)", "not_critical", decideNotification({ ...crit, severity: "info" }, on, NOW))
   check("notify", "already sent", "already_sent", decideNotification({ ...crit, notified_at: "x" }, on, NOW))
-  check("notify", "critical at 02:00", "quiet_hours", decideNotification(crit, on, ct("02:00")))
+  for (const type of ALERT_TYPES) {
+    const exempt = type === "freeze_risk" || type === "system_off"
+    check("notify", `critical ${type} at 02:00`, exempt ? "send" : "quiet_hours", decideNotification({ ...crit, type }, on, ct("02:00")))
+  }
+  for (const type of ["freeze_risk", "system_off"]) {
+    check("notify", `warning ${type} at 02:00`, "not_critical", decideNotification({ ...crit, type, severity: "warning" }, on, ct("02:00")))
+    check("notify", `critical ${type} at 02:00, email off`, "disabled", decideNotification({ ...crit, type }, { ...on, alerts_notifications_enabled: false }, ct("02:00")))
+    check("notify", `critical ${type} at 02:00, acknowledged`, "acknowledged", decideNotification({ ...crit, type, acknowledged_at: "x" }, on, ct("02:00")))
+  }
   for (const [t, quiet] of [["21:59", false], ["22:00", true], ["06:59", true], ["07:00", false]] as [string, boolean][]) {
     check("notify", `quiet hours at ${t}`, quiet, inQuietHours(on, ct(t)))
   }
@@ -532,6 +605,7 @@ async function main() {
   await scope()
   await lifecycle()
   await clamping()
+  await masterSwitch()
   freezeFloor()
   await ingestion()
   await weather()

@@ -4,6 +4,7 @@
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createSeamProvider } from "./seam"
 import { clampPresets, type PresetClamp, type ThermostatProvider } from "./provider"
+import { isAutomationEnabled } from "@/lib/app-settings"
 import { limitsOf, minGapOf } from "./limits"
 import { loadClimateConfig } from "./load"
 import { localToUtc } from "./time"
@@ -72,7 +73,7 @@ export async function reconcileAll(
     .select("value")
     .eq("key", "thermostat_automation_enabled")
     .single()
-  const masterEnabled = masterRow?.value === true
+  const masterEnabled = isAutomationEnabled(masterRow?.value)
   if (!masterEnabled && !forceDryRun) {
     return []
   }

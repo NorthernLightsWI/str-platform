@@ -5,7 +5,8 @@ import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createSeamProvider } from "@/lib/thermostat/seam"
 import { reconcileAll } from "@/lib/thermostat/reconcile"
-import { FREEZE_FLOOR_F, guardSettingEntry } from "@/lib/thermostat/limits"
+import { writeAppSettings } from "@/lib/app-settings"
+import { FREEZE_FLOOR_F } from "@/lib/thermostat/limits"
 import type { SeamDevice } from "@/lib/thermostat/provider"
 
 async function requireAdmin() {
@@ -27,18 +28,11 @@ async function getSeamKey(): Promise<string> {
 
 // ── API key / master settings ─────────────────────────────────────────────────
 
-export async function saveSeamSettings(entries: Record<string, string>) {
+export async function saveSeamSettings(entries: Record<string, string | boolean>): Promise<{ ok?: boolean; error?: string }> {
   try {
     await requireAdmin()
-    const admin = createAdminClient()
-    for (const [key, value] of Object.entries(entries)) {
-      const guard = guardSettingEntry(key, value)
-      if (guard) return { error: guard }
-      const { error } = await admin
-        .from("app_settings")
-        .upsert({ key, value: value || null }, { onConflict: "key" })
-      if (error) return { error: error.message }
-    }
+    const r = await writeAppSettings(createAdminClient(), entries)
+    if (r.error) return r
     revalidatePath("/settings")
     return { ok: true }
   } catch (e) {

@@ -31,6 +31,7 @@ import {
 
 import type { ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
 import { LIMIT_FIELDS, LIMIT_KEYS, MIN_GAP_SETTING, type SettingsMap } from "@/lib/thermostat/limits"
+import { isAutomationEnabled } from "@/lib/app-settings"
 import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
 
 function parseSettingValue(raw: unknown): string {
@@ -299,7 +300,7 @@ export default async function SettingsPage() {
 
   const thermostatProps: ThermostatTabProps & { initialApiKey: string } = {
     workspaceMode    : rawSettings.seam_workspace_mode         ?? "sandbox",
-    masterEnabled    : rawSettings.thermostat_automation_enabled === "true",
+    masterEnabled    : isAutomationEnabled((settingsData ?? []).find(s => s.key === "thermostat_automation_enabled")?.value),
     initialApiKey    : rawSettings.seam_api_key                ?? "",
     initialProperties: thermostatVisibleProps,
     initialDevices   : thermostatDevices,

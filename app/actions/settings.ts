@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache"
 import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
-import { guardSettingEntry } from "@/lib/thermostat/limits"
+import { writeAppSettings } from "@/lib/app-settings"
 import { runOwnerRezSync }   from "@/lib/sync/ownerrez"
 import { runReviewsSync }    from "@/lib/sync/reviews"
 import { runAmenitiesSync }  from "@/lib/sync/amenities"
@@ -29,16 +29,11 @@ async function requireAdmin() {
 
 // ── Credential storage ────────────────────────────────────────────────────────
 
-export async function saveSetting(key: string, value: string) {
+export async function saveSetting(key: string, value: string): Promise<{ ok?: boolean; error?: string }> {
   try {
     await requireAdmin()
-    const guard = guardSettingEntry(key, value)
-    if (guard) return { error: guard }
-    const admin = createAdminClient()
-    const { error } = await admin
-      .from("app_settings")
-      .upsert({ key, value: value || null }, { onConflict: "key" })
-    if (error) return { error: error.message }
+    const r = await writeAppSettings(createAdminClient(), { [key]: value })
+    if (r.error) return r
     revalidatePath("/settings")
     return { ok: true }
   } catch (e) {
@@ -46,18 +41,11 @@ export async function saveSetting(key: string, value: string) {
   }
 }
 
-export async function saveSettings(entries: Record<string, string>) {
+export async function saveSettings(entries: Record<string, string>): Promise<{ ok?: boolean; error?: string }> {
   try {
     await requireAdmin()
-    const admin = createAdminClient()
-    for (const [key, value] of Object.entries(entries)) {
-      const guard = guardSettingEntry(key, value)
-      if (guard) return { error: guard }
-      const { error } = await admin
-        .from("app_settings")
-        .upsert({ key, value: value || null }, { onConflict: "key" })
-      if (error) return { error: error.message }
-    }
+    const r = await writeAppSettings(createAdminClient(), entries)
+    if (r.error) return r
     revalidatePath("/settings")
     return { ok: true }
   } catch (e) {

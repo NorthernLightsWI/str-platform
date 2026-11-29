@@ -37,12 +37,13 @@ type Sample = {
   cool   : number | null
   mode   : string | null
   outdoor: number | null
+  cooling: boolean | null
 }
 
 /** Forward-fill partial readings into full samples, dropping values that are too old. */
 function fillSamples(readings: Reading[], staleMs: number): Sample[] {
-  const held = new Map<string, { value: number | string; at: number }>()
-  const take = <T extends number | string>(key: string, value: T | null, at: number, maxAge: number): T | null => {
+  const held = new Map<string, { value: number | string | boolean; at: number }>()
+  const take = <T extends number | string | boolean>(key: string, value: T | null, at: number, maxAge: number): T | null => {
     if (value !== null) held.set(key, { value, at })
     const h = held.get(key)
     return h && at - h.at <= maxAge ? (h.value as T) : null
@@ -56,6 +57,7 @@ function fillSamples(readings: Reading[], staleMs: number): Sample[] {
       cool   : take("cool",    r.cool_set_f,     at, SETPOINT_CARRY_MS),
       mode   : take("mode",    r.mode,           at, SETPOINT_CARRY_MS),
       outdoor: take("outdoor", r.outdoor_temp_f, at, staleMs),
+      cooling: take("cooling", r.is_cooling,     at, staleMs),
     }
   })
 }
@@ -89,7 +91,8 @@ type Env = {
   cool     : number | null
   mode     : string | null
   outdoor  : number | null
-  occ      : Occupancy
+  occ      : Occupancy   // check-in to check-out
+  preOcc   : Occupancy   // also the lead time before check-in; system_off only
   band     : Band
   limits   : Limits
   scheduled: AlertDetails["scheduled_setpoint"]
@@ -108,7 +111,8 @@ function buildEnv(ctx: ThermostatContext, now: Date): Env {
   const lastIndoor = [...ctx.readings].reverse().find(r => r.indoor_temp_f !== null && Date.parse(r.recorded_at) <= nowMs)
   const indoorFresh = fresh && !!lastIndoor && nowMs - Date.parse(lastIndoor.recorded_at) <= staleMs
 
-  const occ    = occupancyAt(ctx.stays, nowMs, ctx.thresholds.occupiedLeadHours)
+  const occ    = occupancyAt(ctx.stays, nowMs, 0)
+  const preOcc = occupancyAt(ctx.stays, nowMs, ctx.thresholds.occupiedLeadHours)
   const band   = bandOf(ctx.climate, occ.occupied)
   const limits = limitsOf(ctx.climate)
 
@@ -130,7 +134,7 @@ function buildEnv(ctx: ThermostatContext, now: Date): Env {
   }
 
   return {
-    ctx, nowMs, samples, fresh, occ, band, limits, scheduled,
+    ctx, nowMs, samples, fresh, occ, preOcc, band, limits, scheduled,
     indoor : indoorFresh ? last.indoor : null,
     heat   : fresh ? last.heat : null,
     cool   : fresh ? last.cool : null,
@@ -162,30 +166,46 @@ function limitBreach(e: Env): RuleResult {
   })
 }
 
+/**
+ * Setpoints the mode is acting on: heat → heat, cool → cool, off → neither, everything else
+ * (heat_cool, auto, eco, not reported) → both.
+ */
+function activeSetpoints(mode: string | null, heat: number | null, cool: number | null) {
+  return {
+    heat: mode === "cool" || mode === "off" ? null : heat,
+    cool: mode === "heat" || mode === "off" ? null : cool,
+  }
+}
+
 function setpointOutOfBand(e: Env): RuleResult {
   const type = "setpoint_out_of_band"
-  if (e.heat === null && e.cool === null) return unknown(type, "No current setpoints")
+  if (e.mode === "off") return clear(type)   // system_off covers this
+  const { heat, cool } = activeSetpoints(e.mode, e.heat, e.cool)
+  if (heat === null && cool === null) return unknown(type, "No current setpoint for the active mode")
 
-  if (e.heat !== null && e.heat < FREEZE_FLOOR_F) {
-    return result(type, "firing", "warning", `Heat setpoint ${e.heat}°F is under the ${FREEZE_FLOOR_F}°F freeze floor`, {
+  if (heat !== null && heat < FREEZE_FLOOR_F) {
+    return result(type, "firing", "warning", `Heat setpoint ${heat}°F is under the ${FREEZE_FLOOR_F}°F freeze floor`, {
       immediate: true, freeze_floor_f: FREEZE_FLOOR_F,
     })
   }
 
-  const out = (heat: number | null, cool: number | null): boolean | null =>
-    heat === null && cool === null ? null
-      : (heat !== null && heat < e.band.minHeatF) || (cool !== null && cool > e.band.maxCoolF)
-  if (!out(e.heat, e.cool)) return clear(type)
+  const out = (h: number | null, c: number | null, mode: string | null): boolean | null => {
+    if (mode === "off") return false
+    const a = activeSetpoints(mode, h, c)
+    if (a.heat === null && a.cool === null) return null
+    return (a.heat !== null && a.heat < e.band.minHeatF) || (a.cool !== null && a.cool > e.band.maxCoolF)
+  }
+  if (!out(e.heat, e.cool, e.mode)) return clear(type)
 
   // Judge the run against the current band, and never count time before that band applied.
-  const run   = streakStart(e.samples, s => out(s.heat, s.cool), SETPOINT_CARRY_MS)
+  const run   = streakStart(e.samples, s => out(s.heat, s.cool, s.mode), SETPOINT_CARRY_MS)
   const start = Math.max(run ?? e.nowMs, e.occ.sinceMs)
   const held  = minutes(e.nowMs - start)
   if (held < e.ctx.thresholds.outOfBandMinutes) return clear(type)
 
   const parts: string[] = []
-  if (e.heat !== null && e.heat < e.band.minHeatF) parts.push(`heat ${e.heat}°F is below the ${e.band.name} minimum ${e.band.minHeatF}°F`)
-  if (e.cool !== null && e.cool > e.band.maxCoolF) parts.push(`cool ${e.cool}°F is above the ${e.band.name} maximum ${e.band.maxCoolF}°F`)
+  if (heat !== null && heat < e.band.minHeatF) parts.push(`heat ${heat}°F is below the ${e.band.name} minimum ${e.band.minHeatF}°F`)
+  if (cool !== null && cool > e.band.maxCoolF) parts.push(`cool ${cool}°F is above the ${e.band.name} maximum ${e.band.maxCoolF}°F`)
   return result(type, "firing", "warning", `${parts.join(" and ")} for ${held} min`, {
     immediate: false, held_minutes: held, threshold_minutes: e.ctx.thresholds.outOfBandMinutes,
   })
@@ -198,22 +218,23 @@ function systemOff(e: Env): RuleResult {
   if (e.mode !== "off") return clear(type)
 
   const cold = e.outdoor === null ? null : e.outdoor < t.systemOffOutdoorF
-  if (!e.occ.occupied && cold === null) return unknown(type, "Vacant and outdoor temperature unknown")
-  if (!e.occ.occupied && !cold) return clear(type)
+  const { preOcc } = e
+  if (!preOcc.occupied && cold === null) return unknown(type, "Vacant and outdoor temperature unknown")
+  if (!preOcc.occupied && !cold) return clear(type)
 
   // The 30 minutes start when the mode is off AND a reason to care applies.
   const offStart  = streakStart(e.samples, s => (s.mode === null ? null : s.mode === "off"), SETPOINT_CARRY_MS) ?? e.nowMs
   const coldStart = streakStart(e.samples, s => (s.outdoor === null ? null : s.outdoor < t.systemOffOutdoorF), SETPOINT_CARRY_MS) ?? offStart
-  const careStart = Math.min(e.occ.occupied ? e.occ.sinceMs : Infinity, cold ? coldStart : Infinity)
+  const careStart = Math.min(preOcc.occupied ? preOcc.sinceMs : Infinity, cold ? coldStart : Infinity)
   const held      = minutes(e.nowMs - Math.max(offStart, careStart))
 
   const critical = e.indoor !== null && e.indoor < t.systemOffCriticalF
   if (!critical && held < t.systemOffMinutes) return clear(type)
 
-  const why = [e.occ.occupied ? "the unit is occupied" : null, cold ? `it is ${e.outdoor}°F outside` : null].filter(Boolean).join(" and ")
+  const why = [preOcc.reason === "active_booking" ? "the unit is occupied" : preOcc.occupied ? `check-in is within ${t.occupiedLeadHours} hours` : null, cold ? `it is ${e.outdoor}°F outside` : null].filter(Boolean).join(" and ")
   return result(type, "firing", critical ? "critical" : "warning",
     `System is off while ${why} (${held} min)${critical ? `, indoor ${e.indoor}°F` : ""}`, {
-      held_minutes: held, threshold_minutes: t.systemOffMinutes, occupied: e.occ.occupied, cold_outdoors: cold,
+      held_minutes: held, threshold_minutes: t.systemOffMinutes, occupancy: preOcc.reason, cold_outdoors: cold,
     })
 }
 
@@ -299,6 +320,10 @@ function fastDrop(e: Env): RuleResult {
   const peak = window.reduce((a, b) => (b.indoor_temp_f! > a.indoor_temp_f! ? b : a))
   const drop = peak.indoor_temp_f! - e.indoor
   if (drop < t.fastDropF) return clear(type)
+
+  // Ignore a drop the air conditioning made, including a cycle that ended before this reading.
+  const peakMs = Date.parse(peak.recorded_at)
+  if (e.samples.some(s => s.at >= peakMs && (s.cooling === true || s.mode === "cool"))) return clear(type)
   return result(type, "firing", "warning",
     `Indoor fell ${drop.toFixed(1)}°F (${peak.indoor_temp_f}→${e.indoor}°F) within ${t.fastDropMinutes} min`, {
       drop_f: drop, from_f: peak.indoor_temp_f, peak_at: peak.recorded_at, window_minutes: t.fastDropMinutes,
