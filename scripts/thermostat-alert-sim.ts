@@ -12,6 +12,11 @@ import { isAutomationEnabled, writeAppSettings } from "../lib/app-settings"
 import { evaluateAlerts } from "../lib/alerts/engine"
 import { decideNotification, inQuietHours } from "../lib/alerts/notify"
 import { ALERT_TYPES } from "../lib/alerts/types"
+import { authorizeCaller, signRequest } from "../lib/thermostat/endpoint-auth"
+import { POST as postAlerts } from "../app/api/thermostats/alerts-evaluate/route"
+import { POST as postCleanup } from "../app/api/thermostats/cleanup/route"
+import { POST as postPoll } from "../app/api/thermostats/poll/route"
+import { GET as getReconcile, POST as postReconcile } from "../app/api/thermostats/reconcile/route"
 import { getOutdoorTempF } from "../lib/weather"
 import { ingestSeamEvent, pollThermostats } from "../lib/thermostat/ingest"
 import { buildDevicePresets, DeviceRefusedError, parseSeamCapabilities, type DeviceCapabilities } from "../lib/thermostat/capabilities"
@@ -1394,6 +1399,67 @@ async function notifications() {
   check("time", "midnight local", "2026-01-15T06:00:00.000Z", localToUtc("2026-01-15", "00:00", "America/Chicago"))
 }
 
+// ── Endpoint signatures ──────────────────────────────────────────────────────
+async function endpointAuth() {
+  const keep = { ...process.env }
+  const SECRET = "a1".repeat(32), LEGACY = "legacy-sync-secret", PATH = "/api/thermostats/reconcile"
+  process.env.THERMOSTAT_CRON_SECRET = SECRET
+  process.env.SYNC_SECRET = LEGACY
+  delete process.env.CRON_SECRET
+  const now = Date.now(), ts = (ago = 0) => String(Math.floor(now / 1000) - ago)
+  const req = (path: string, headers: Record<string, string> = {}, method = "POST") => new Request(`https://fcch-str.vercel.app${path}`, { method, headers })
+  const signed = (o: { path?: string; signPath?: string; ago?: number; secret?: string; patch?: Record<string, string> } = {}) => {
+    const t = ts(o.ago), path = o.path ?? PATH
+    return req(path, { "x-thermostat-timestamp": t, "x-thermostat-signature": signRequest(o.secret ?? SECRET, t, o.signPath ?? path), ...o.patch })
+  }
+  const auth = (r: Request) => String(authorizeCaller(r, { now }))
+  check("auth", "valid signature", "signature", auth(signed()))
+  check("auth", "tampered path", "null", auth(signed({ path: "/api/thermostats/poll", signPath: PATH })))
+  check("auth", "query added after signing", "null", auth(signed({ path: PATH + "?dry=true", signPath: PATH })))
+  check("auth", "119 seconds old", "signature", auth(signed({ ago: 119 })))
+  check("auth", "125 seconds old", "null", auth(signed({ ago: 125 })))
+  check("auth", "30 seconds ahead (clock difference)", "signature", auth(signed({ ago: -30 })))
+  check("auth", "5 minutes ahead", "null", auth(signed({ ago: -300 })))
+  check("auth", "timestamp changed after signing", "null", auth(signed({ patch: { "x-thermostat-timestamp": ts(1) } })))
+  check("auth", "wrong secret", "null", auth(signed({ secret: "b2".repeat(32) })))
+  check("auth", "one character changed", "null", (() => { const r = signed(); const v = r.headers.get("x-thermostat-signature")!; r.headers.set("x-thermostat-signature", (v[0] === "0" ? "1" : "0") + v.slice(1)); return auth(r) })())
+  check("auth", "missing headers", "null", auth(req(PATH)))
+  check("auth", "missing signature", "null", auth(req(PATH, { "x-thermostat-timestamp": ts() })))
+  check("auth", "missing timestamp", "null", auth(req(PATH, { "x-thermostat-signature": signRequest(SECRET, ts(), PATH) })))
+  check("auth", "signature of the wrong shape", "null", auth(signed({ patch: { "x-thermostat-signature": "zz" } })))
+  check("auth", "timestamp that is not a number", "null", auth(signed({ patch: { "x-thermostat-timestamp": "now" } })))
+  check("auth", "legacy secret still works", "secret", auth(req(PATH, { authorization: `Bearer ${LEGACY}` })))
+  check("auth", "wrong legacy secret", "null", auth(req(PATH, { authorization: "Bearer nope" })))
+  check("auth", "signing secret is not accepted as a bearer token", "null", auth(req(PATH, { authorization: `Bearer ${SECRET}` })))
+  process.env.THERMOSTAT_CRON_SECRET = SECRET + "\n"
+  check("auth", "trailing newline in the environment variable", "signature", auth(signed()))
+  process.env.THERMOSTAT_CRON_SECRET = "short"
+  check("auth", "signing secret too short: never accepted", "null", auth(signed({ secret: "short" })))
+  delete process.env.THERMOSTAT_CRON_SECRET
+  check("auth", "signing secret not set: never accepted", "null", auth(signed({ secret: "x" })))
+  delete process.env.SYNC_SECRET
+  check("auth", "no secrets at all: bearer 'undefined' refused", "null", auth(req(PATH, { authorization: "Bearer undefined" })))
+  check("auth", "no secrets at all: empty bearer refused", "null", auth(req(PATH, { authorization: "Bearer " })))
+
+  // The routes themselves. No database is configured here, so "let in" shows up as a 500.
+  for (const k of ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]) delete process.env[k]
+  process.env.THERMOSTAT_CRON_SECRET = SECRET; process.env.SYNC_SECRET = LEGACY
+  const err = console.error; console.error = () => {}
+  for (const [name, post] of [["reconcile", postReconcile], ["poll", postPoll], ["alerts-evaluate", postAlerts], ["cleanup", postCleanup]] as [string, (r: Request) => Promise<Response>][]) {
+    const path = `/api/thermostats/${name}`
+    const bad  = await post(req(path)), old = await post(signed({ path, ago: 300 })), other = await post(signed({ path, signPath: "/api/thermostats/other" }))
+    const sig  = await post(signed({ path })), legacy = await post(req(path, { authorization: `Bearer ${LEGACY}` }))
+    check("auth", `${name}: none / old / other path / signed / legacy`, "401 401 401 500 500", [bad, old, other, sig, legacy].map(r => r.status).join(" "))
+    check("auth", `${name}: scheduled failures carry no details`, "failed, see logs", (await sig.json()).error)
+    check("auth", `${name}: manual failures do`, false, (await legacy.json()).error === "failed, see logs")
+  }
+  console.error = err
+  check("auth", "reconcile GET without CRON_SECRET is refused", 401, (await getReconcile(req(PATH, { authorization: "Bearer undefined" }, "GET"))).status)
+  check("auth", "reconcile GET does not take signed calls", 401, (await getReconcile(signed())).status)
+  for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k]
+  Object.assign(process.env, keep)
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────
 async function main() {
   await rules()
@@ -1408,6 +1474,7 @@ async function main() {
   await ingestion()
   await weather()
   await notifications()
+  await endpointAuth()
 
   check("coverage", "every rule opened at least once", ALERT_TYPES.length, ALERT_TYPES.filter(t => typesOpened.has(t)).length)
   check("coverage", `complete, log-only details (${alertsChecked} checks)`, 0, detailsMissing)

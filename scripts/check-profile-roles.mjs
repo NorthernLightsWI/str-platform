@@ -54,6 +54,7 @@ async function database({ withGuard }) {
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;`)
   for (const f of readdirSync(MIGS).filter(f => f.endsWith(".sql")).sort()) {
     if (f === GUARD && !withGuard) continue
+    if (f.includes("thermostat_scheduler")) continue   // needs pg_cron and pg_net; see check-thermostat-scheduler.ts
     const sql = readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, "")
     try { await db.exec(sql) } catch (e) { throw new Error(`${f}: ${e.message}`) }
   }
