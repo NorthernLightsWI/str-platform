@@ -1,7 +1,8 @@
 // Vendor-neutral thermostat adapter interface.
 // All reconcile and polling logic talks only to this — swap the implementation by changing the factory.
 
-import { clampSetpoints, type ClampRecord, type Limits } from "./limits"
+import type { PresetClamp, PresetInput } from "./capabilities"
+import { clampSetpoints, type Limits } from "./limits"
 
 export interface SeamDevice {
   seam_device_id: string
@@ -37,32 +38,37 @@ export interface CreateScheduleParams {
   limits            : Limits   // the preset's setpoints are checked against these before writing
 }
 
-export interface EnsurePresetsParams {
-  device_id    : string
-  occupied_heat: number
-  occupied_cool: number
-  vacant_heat  : number
-  vacant_cool  : number
-  freeze_floor : number
-  limits       : Limits
-  min_gap_f    : number
-}
+export type EnsurePresetsParams = PresetInput & { device_id: string }
 
-export type PresetClamp = ClampRecord & { preset: "occupied" | "vacant" }
+export type { PresetClamp }
+
+/** The vendor has no such schedule or will not change it; the caller should recreate it. */
+export class ScheduleNotUpdatableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "ScheduleNotUpdatableError"
+  }
+}
 
 export interface ThermostatProvider {
   listDevices(): Promise<SeamDevice[]>
   getState(deviceId: string): Promise<DeviceState>
   /** Read-only. One failing device does not fail the others. */
   poll(deviceIds: string[]): Promise<PollResult[]>
-  /** Writes the occupied/vacant presets, always clamped to limits. Returns what was clamped. */
+  /**
+   * Writes the occupied/vacant presets the device can hold, always clamped to limits. Returns what
+   * was clamped. Throws DeviceRefusedError, writing nothing, when they cannot fit the device.
+   */
   ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
   setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
   createSchedule(params: CreateScheduleParams): Promise<string>   // returns seam_schedule_id
+  /** Throws ScheduleNotUpdatableError when the schedule has to be recreated instead. */
+  updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void>
+  /** A schedule that is already gone counts as deleted. */
   deleteSchedule(seamScheduleId: string): Promise<void>
 }
 
-/** The one place preset setpoints are computed, shared by every provider and by reconcile. */
+/** Planned setpoints before device capabilities are known (dry runs). Device writes use buildDevicePresets. */
 export function clampPresets(p: Omit<EnsurePresetsParams, "device_id">) {
   const opts     = { minGapF: p.min_gap_f, freezeFloorF: p.freeze_floor }
   const occupied = clampSetpoints({ heat: p.occupied_heat, cool: p.occupied_cool }, p.limits, opts)

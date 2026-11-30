@@ -151,8 +151,9 @@ export function assertPresetWithinLimits(
   if (preset.heat !== null && (preset.heat > Math.max(limits.heatMaxF, FREEZE_FLOOR_F) || preset.heat < FREEZE_FLOOR_F)) {
     throw new Error(`Refusing: preset "${preset.key}" heat ${preset.heat}°F is outside ${FREEZE_FLOOR_F}–${limits.heatMaxF}°F`)
   }
-  if (preset.cool !== null && preset.cool < limits.coolMinF) {
-    throw new Error(`Refusing: preset "${preset.key}" cool ${preset.cool}°F is below ${limits.coolMinF}°F`)
+  const coolFloor = Math.max(limits.coolMinF, FREEZE_FLOOR_F)
+  if (preset.cool !== null && preset.cool < coolFloor) {
+    throw new Error(`Refusing: preset "${preset.key}" cool ${preset.cool}°F is below ${coolFloor}°F`)
   }
 }
 

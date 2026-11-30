@@ -1,8 +1,9 @@
 import { Seam } from "seam"
-import { assertPresetWithinLimits, toNum, toNumOrNull, type Limits } from "./limits"
+import { assertPresetFitsDevice, buildDevicePresets, parseSeamCapabilities } from "./capabilities"
+import { assertPresetWithinLimits, toNumOrNull, type Limits } from "./limits"
 import {
-  clampPresets,
   pollWithGetState,
+  ScheduleNotUpdatableError,
   type ThermostatProvider,
   type SeamDevice,
   type DeviceState,
@@ -11,6 +12,11 @@ import {
   type PollResult,
   type PresetClamp,
 } from "./provider"
+
+/** HTTP status of a Seam API error; null for network failures and anything else. */
+function statusOf(err: unknown): number | null {
+  return toNumOrNull((err as any)?.statusCode)
+}
 
 export class SeamThermostatProvider implements ThermostatProvider {
   private client: Seam
@@ -58,21 +64,21 @@ export class SeamThermostatProvider implements ThermostatProvider {
     return pollWithGetState(this, deviceIds)
   }
 
-  /** Last gate before a preset reaches a device: its stored setpoints must be inside the limits. */
+  /** Last gate before a preset reaches a device: its stored setpoints must be inside the limits and the device's range. */
   private async checkPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
     const device  = await this.client.devices.get({ device_id: deviceId })
     const presets = ((device.properties as any)?.available_climate_presets ?? []) as any[]
     const preset  = presets.find(p => p.climate_preset_key === presetKey)
-    assertPresetWithinLimits(
-      preset
-        ? {
-            key : presetKey,
-            heat: toNumOrNull(preset.heating_set_point_fahrenheit),
-            cool: toNumOrNull(preset.cooling_set_point_fahrenheit),
-          }
-        : null,
-      limits,
-    )
+    const stored  = preset
+      ? {
+          key : presetKey,
+          mode: (preset.hvac_mode_setting ?? null) as string | null,
+          heat: toNumOrNull(preset.heating_set_point_fahrenheit),
+          cool: toNumOrNull(preset.cooling_set_point_fahrenheit),
+        }
+      : null
+    assertPresetWithinLimits(stored, limits)
+    assertPresetFitsDevice(stored!, parseSeamCapabilities(device))
   }
 
   async setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
@@ -97,23 +103,38 @@ export class SeamThermostatProvider implements ThermostatProvider {
     return schedule.thermostat_schedule_id
   }
 
+  async updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void> {
+    try {
+      await this.client.thermostats.schedules.update({
+        thermostat_schedule_id: seamScheduleId,
+        ends_at               : endsAt,
+      })
+    } catch (err) {
+      // Only a definite "no" leads to a recreate. Auth, rate-limit, server and network errors are retried next run.
+      const status = statusOf(err)
+      if (status === 400 || status === 404 || status === 409 || status === 422) {
+        throw new ScheduleNotUpdatableError(err instanceof Error ? err.message : String(err))
+      }
+      throw err
+    }
+  }
+
   async deleteSchedule(seamScheduleId: string): Promise<void> {
-    await this.client.thermostats.schedules.delete({
-      thermostat_schedule_id: seamScheduleId,
-    })
+    try {
+      await this.client.thermostats.schedules.delete({
+        thermostat_schedule_id: seamScheduleId,
+      })
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err
+    }
   }
 
   // Ensure both climate presets exist on the device, creating/updating as needed.
-  // Setpoints are always clamped to the property's limits, the freeze floor and the
-  // larger of the configured gap and the gap the device itself requires.
+  // Built from the device's own capabilities; refused before any write if they cannot fit.
   async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
     const { device_id } = params
     const device    = await this.client.devices.get({ device_id })
-    const deviceGap = toNum((device.properties as any)?.min_heating_cooling_delta_fahrenheit, 0)
-    const { occupied, vacant, clamps } = clampPresets({
-      ...params,
-      min_gap_f: Math.max(params.min_gap_f, deviceGap),
-    })
+    const { presets, clamps } = buildDevicePresets(parseSeamCapabilities(device), params)
 
     for (const c of clamps) {
       console.warn(`[thermostat] clamped ${c.preset} ${c.field} ${c.from}°F → ${c.to}°F (${c.reason}) device=${device_id}`)
@@ -122,27 +143,14 @@ export class SeamThermostatProvider implements ThermostatProvider {
     const existing: string[] = ((device.properties as any)?.available_climate_presets ?? [])
       .map((p: any) => p.climate_preset_key as string)
 
-    const presets = [
-      {
-        key : "occupied",
-        heat: occupied.heat,
-        cool: occupied.cool,
-      },
-      {
-        key : "vacant",
-        heat: vacant.heat,
-        cool: vacant.cool,
-      },
-    ]
-
     for (const preset of presets) {
       const body = {
         device_id         : device_id,
         climate_preset_key: preset.key,
         name              : preset.key === "occupied" ? "Occupied" : "Vacant",
-        hvac_mode_setting : "heat_cool" as const,
-        heating_set_point_fahrenheit: preset.heat,
-        cooling_set_point_fahrenheit: preset.cool,
+        hvac_mode_setting : preset.mode,
+        ...(preset.heat !== null && { heating_set_point_fahrenheit: preset.heat }),
+        ...(preset.cool !== null && { cooling_set_point_fahrenheit: preset.cool }),
       }
       if (existing.includes(preset.key)) {
         await this.client.thermostats.updateClimatePreset(body)

@@ -3,25 +3,30 @@
 
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createSeamProvider } from "./seam"
-import { clampPresets, type PresetClamp, type ThermostatProvider } from "./provider"
+import { DeviceRefusedError } from "./capabilities"
+import { clampPresets, ScheduleNotUpdatableError, type PresetClamp, type ThermostatProvider } from "./provider"
 import { isAutomationEnabled } from "@/lib/app-settings"
 import { limitsOf, minGapOf } from "./limits"
 import { loadClimateConfig } from "./load"
-import { localToUtc } from "./time"
+import { diffSchedules, mergeWindows, planWindows, type ExistingRow, type Wanted } from "./schedule-plan"
 import { buildPropertyGroups } from "@/lib/property-groups"
 
 const LOOKAHEAD_DAYS = 14
+// Dates are local but "today" below is UTC, so a stay must not drop out of the query the evening
+// before check-out. Two days also keeps back-to-back stays merged until the next guest is in.
+const LOOKBACK_DAYS  = 2
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 type ReconcileAction = {
-  type         : "create" | "update_end" | "delete" | "skip"
+  type         : "create" | "update_end" | "delete"
   thermostat_id: string
   booking_id   : string | null
   starts_at    : string
   ends_at      : string
   reason       : string
   seam_schedule_id?: string
+  schedule_id     ?: string   // our thermostat_schedules row
 }
 
 export type ReconcileResult = {
@@ -35,29 +40,19 @@ export type ReconcileResult = {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/** Merge overlapping date windows. Input must have string arrival/departure (DATE). */
-function mergeWindows(
-  bookings: Array<{ arrival: string; departure: string; booking_id: string }>
-): Array<{ arrival: string; departure: string; booking_ids: string[] }> {
-  if (bookings.length === 0) return []
-  const sorted = [...bookings].sort((a, b) => a.arrival.localeCompare(b.arrival))
-  const merged: Array<{ arrival: string; departure: string; booking_ids: string[] }> = []
-  let cur = { arrival: sorted[0].arrival, departure: sorted[0].departure, booking_ids: [sorted[0].booking_id] }
-
-  for (let i = 1; i < sorted.length; i++) {
-    const b = sorted[i]
-    if (b.arrival <= cur.departure) {
-      // Overlapping — extend
-      if (b.departure > cur.departure) cur.departure = b.departure
-      cur.booking_ids.push(b.booking_id)
-    } else {
-      merged.push(cur)
-      cur = { arrival: b.arrival, departure: b.departure, booking_ids: [b.booking_id] }
-    }
-  }
-  merged.push(cur)
-  return merged
+/** Fails closed: a failed read must never look like "no bookings" or "no schedules". */
+async function load(label: string, query: PromiseLike<{ data: any; error: any }>): Promise<any[]> {
+  const { data, error } = await query
+  if (error) throw new Error(`Could not load ${label}: ${error.message}`)
+  return data ?? []
 }
+
+async function save(label: string, query: PromiseLike<{ error: any }>): Promise<void> {
+  const { error } = await query
+  if (error) throw new Error(`${label} was not saved: ${error.message}`)
+}
+
+const iso = (t: number) => new Date(t).toISOString()
 
 // ── Main reconcile ─────────────────────────────────────────────────────────────
 
@@ -78,35 +73,32 @@ export async function reconcileAll(
     return []
   }
 
-  // Load API key and workspace mode
-  const { data: keyRow }  = await admin.from("app_settings").select("value").eq("key", "seam_api_key").single()
-  const { data: modeRow } = await admin.from("app_settings").select("value").eq("key", "seam_workspace_mode").single()
-  const { data: tzRow }   = await admin.from("app_settings").select("value").eq("key", "thermostat_timezone").single()
-  const { data: ciRow }   = await admin.from("app_settings").select("value").eq("key", "default_checkin_time").single()
-  const { data: coRow }   = await admin.from("app_settings").select("value").eq("key", "default_checkout_time").single()
-
-  const apiKey   = typeof keyRow?.value  === "string" ? keyRow.value.trim()  : ""
-  const tz       = typeof tzRow?.value   === "string" ? tzRow.value          : "America/Chicago"
-  const defCiTime = typeof ciRow?.value  === "string" ? ciRow.value          : "16:00:00"
-  const defCoTime = typeof coRow?.value  === "string" ? coRow.value          : "11:00:00"
-  const workspaceMode = typeof modeRow?.value === "string" ? modeRow.value : "sandbox"
-
   // Load all visible, active properties with group info and POI
-  const { data: propData } = await (admin as any)
+  const propData = await load("properties", (admin as any)
     .from("visible_properties")
     .select("id, internal_name, external_name, parent_property_id, is_active")
-    .eq("is_active", true)
+    .eq("is_active", true))
 
-  if (!propData || propData.length === 0) return []
+  if (propData.length === 0) return []
 
   // Installer limits. Fails closed: without them nothing can be clamped, so nothing is written.
   const climateConfig = await loadClimateConfig(admin, propData.map((p: any) => p.id))
 
+  const text = (key: string, fallback: string) => {
+    const v = climateConfig.settings[key]
+    return typeof v === "string" ? v : fallback
+  }
+  const apiKey        = text("seam_api_key", "").trim()
+  const tz            = text("thermostat_timezone", "America/Chicago")
+  const defCiTime     = text("default_checkin_time", "16:00:00")
+  const defCoTime     = text("default_checkout_time", "11:00:00")
+  const workspaceMode = text("seam_workspace_mode", "sandbox")
+
   // Load POI for check-in/check-out times per property
-  const { data: poiData } = await (admin as any)
+  const poiData = await load("check-in times", (admin as any)
     .from("visible_property_operational_info")
     .select("property_id, check_in_time, check_out_time")
-    .in("property_id", propData.map((p: any) => p.id))
+    .in("property_id", propData.map((p: any) => p.id)))
 
   const poiByProperty = new Map<string, { check_in_time: string; check_out_time: string }>()
   for (const poi of (poiData ?? [])) {
@@ -117,19 +109,19 @@ export async function reconcileAll(
   }
 
   // Load thermostat settings for all properties
-  const { data: settingsData } = await (admin as any)
+  const settingsData = await load("thermostat settings", (admin as any)
     .from("visible_thermostat_settings")
     .select("*")
-    .in("property_id", propData.map((p: any) => p.id))
+    .in("property_id", propData.map((p: any) => p.id)))
 
   const settingsByProperty = new Map<string, any>()
   for (const s of (settingsData ?? [])) settingsByProperty.set(s.property_id, s)
 
   // Load thermostats
-  const { data: thermostatData } = await (admin as any)
+  const thermostatData = await load("thermostats", (admin as any)
     .from("visible_thermostats")
     .select("*")
-    .in("property_id", propData.map((p: any) => p.id))
+    .in("property_id", propData.map((p: any) => p.id)))
 
   const thermostatsByProperty = new Map<string, any[]>()
   for (const t of (thermostatData ?? [])) {
@@ -147,17 +139,17 @@ export async function reconcileAll(
 
   // Date range: today → today + LOOKAHEAD_DAYS
   const now     = deps.now ?? new Date()
-  const todayStr = now.toISOString().slice(0, 10)
+  const fromStr  = new Date(now.getTime() - LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
   const endStr   = new Date(now.getTime() + LOOKAHEAD_DAYS * 86_400_000).toISOString().slice(0, 10)
 
   // Load bookings for all visible properties in lookahead window
-  const { data: bookingData } = await (admin as any)
+  const bookingData = await load("bookings", (admin as any)
     .from("visible_bookings")
     .select("id, property_id, arrival, departure")
     .neq("status", "cancelled")
     .eq("is_block", false)
     .lt("arrival", endStr)
-    .gt("departure", todayStr)
+    .gte("departure", fromStr))
 
   const bookingsByProperty = new Map<string, any[]>()
   for (const b of (bookingData ?? [])) {
@@ -168,13 +160,13 @@ export async function reconcileAll(
 
   // Load existing thermostat_schedules
   const thermostatIds = (thermostatData ?? []).map((t: any) => t.id)
-  const { data: existingSchedules } = thermostatIds.length > 0
-    ? await (admin as any)
+  const existingSchedules = thermostatIds.length > 0
+    ? await load("thermostat schedules", (admin as any)
         .from("visible_thermostat_schedules")
         .select("*")
         .in("thermostat_id", thermostatIds)
-        .not("status", "in", '("done","cancelled","failed")')
-    : { data: [] }
+        .not("status", "in", '("done","cancelled","failed")'))
+    : []
 
   const schedulesByThermostat = new Map<string, any[]>()
   for (const s of (existingSchedules ?? [])) {
@@ -234,142 +226,158 @@ export async function reconcileAll(
     const planned = clampPresets(presetParams)
     result.clamps = planned.clamps
 
+    const poi  = poiByProperty.get(prop.id)
+    const plan = planWindows(windows, {
+      checkIn      : poi?.check_in_time  ?? defCiTime,
+      checkOut     : poi?.check_out_time ?? defCoTime,
+      tz,
+      warmupMinutes: settings.warmup_minutes,
+      bufferMinutes: settings.checkout_buffer_minutes,
+      now          : now.getTime(),
+    })
+    const held = new Set(plan.problems.flatMap(p => p.booking_ids))
+    for (const p of plan.problems) {
+      const msg = `booking ${p.booking_ids.join(", ")}: ${p.message}`
+      result.errors.push(msg)
+      await admin.from("sync_log").insert({
+        property_id  : prop.id,
+        sync_type    : "thermostat_write",
+        status       : "error",
+        error_message: msg,
+        metadata     : { action: "plan", dry_run: isDryRun },
+      })
+    }
+
     for (const thermostat of propThermostats) {
-      const existing    = schedulesByThermostat.get(thermostat.id) ?? []
-      const wanted: Array<{ starts_at: string; ends_at: string; booking_id: string | null }> = []
+      const live     = !isDryRun && provider ? provider : null
+      const existing = (schedulesByThermostat.get(thermostat.id) ?? []) as ExistingRow[]
+      const diff     = diffSchedules(existing, plan.wanted, { now: now.getTime(), live: !!live, heldBookingIds: held })
 
-      // Build wanted schedule windows
-      let prevEndsAt: string | null = null
-
-      for (const window of windows) {
-        const poi = poiByProperty.get(prop.id)
-        // Check-in time source: POI per property (falls back to app_settings defaults handled above)
-        const ciTime = poi?.check_in_time  ?? defCiTime
-        const coTime = poi?.check_out_time ?? defCoTime
-
-        const checkInUtc  = localToUtc(window.arrival,   ciTime, tz)
-        const checkOutUtc = localToUtc(window.departure,  coTime, tz)
-
-        let startsAt = new Date(checkInUtc).getTime() - settings.warmup_minutes * 60_000
-        const endsAt = new Date(checkOutUtc).getTime() + settings.checkout_buffer_minutes * 60_000
-
-        // Clip: don't overlap previous schedule
-        if (prevEndsAt !== null) {
-          const prevEndMs = new Date(prevEndsAt).getTime()
-          if (startsAt < prevEndMs) startsAt = prevEndMs
+      // Already over: close our row, nothing to send.
+      if (!forceDryRun) {
+        for (const row of diff.finished) {
+          await (admin as any).from("thermostat_schedules").update({ status: "done" }).eq("id", row.id)
         }
+      }
 
-        // Skip if the window is entirely in the past
-        if (endsAt <= now.getTime()) continue
+      // Order matters: room is made first, so an extended stay never overlaps the next one.
+      const base = (row: ExistingRow | null, w: Wanted | null) => ({
+        thermostat_id   : thermostat.id as string,
+        booking_id      : row?.booking_id ?? w?.booking_id ?? null,
+        seam_schedule_id: row?.seam_schedule_id ?? undefined,
+        schedule_id     : row?.id,
+      })
+      const actions: ReconcileAction[] = [
+        ...diff.deletes.map(row => ({
+          ...base(row, null), type: "delete" as const,
+          starts_at: row.starts_at, ends_at: row.ends_at, reason: "No longer in plan",
+        })),
+        ...diff.updates.map(({ row, wanted }) => ({
+          ...base(row, wanted), type: "update_end" as const,
+          starts_at: row.starts_at, ends_at: iso(wanted.end), reason: "End time changed",
+        })),
+        ...diff.creates.map(({ row, wanted }) => ({
+          ...base(row, wanted), type: "create" as const,
+          // A stay already under way starts now; its original start may belong to a finished schedule.
+          starts_at: iso(Math.max(wanted.start, now.getTime())), ends_at: iso(wanted.end),
+          reason: row ? "Planned in a dry run, not on the thermostat yet" : "New schedule",
+        })),
+      ]
+      result.actions.push(...actions)
 
-        const startsAtIso = new Date(startsAt).toISOString()
-        const endsAtIso   = new Date(endsAt).toISOString()
-
-        wanted.push({
-          starts_at : startsAtIso,
-          ends_at   : endsAtIso,
-          booking_id: window.booking_ids[0] ?? null,
+      const logError = async (action: string, msg: string, extra: Record<string, unknown> = {}) => {
+        result.errors.push(`${action} failed: ${msg}`)
+        await admin.from("sync_log").insert({
+          property_id  : prop.id,
+          sync_type    : "thermostat_write",
+          status       : "error",
+          error_message: msg,
+          metadata     : { action, thermostat_id: thermostat.id, ...extra },
         })
-
-        prevEndsAt = endsAtIso
       }
 
-      // Diff: match by starts_at (Seam constraint: starts_at must be unique per device)
-      const existingByStart = new Map(existing.map((s: any) => [s.starts_at as string, s]))
-      const wantedByStart   = new Map(wanted.map(w => [w.starts_at, w]))
-
-      // Delete: planned schedules no longer wanted
-      for (const [startsAt, s] of existingByStart) {
-        if (!wantedByStart.has(startsAt) && s.status === "planned") {
-          result.actions.push({
-            type             : "delete",
-            thermostat_id    : thermostat.id,
-            booking_id       : s.booking_id,
-            starts_at        : s.starts_at,
-            ends_at          : s.ends_at,
-            reason           : "No longer in plan",
-            seam_schedule_id : s.seam_schedule_id ?? undefined,
-          })
-        }
+      const logClamps = async (clamps: PresetClamp[]) => {
+        if (clamps.length === 0) return
+        result.clamps = clamps
+        await (admin as any).from("thermostat_events").insert({
+          property_id  : prop.id,
+          thermostat_id: thermostat.id,
+          action       : "setpoints_clamped",
+          request      : presetParams,
+          response     : { dry_run: !live, clamps },
+          source       : "cron",
+        })
+        await admin.from("sync_log").insert({
+          property_id   : prop.id,
+          sync_type     : "thermostat_clamp",
+          status        : "success",
+          records_synced: 0,
+          metadata      : { dry_run: !live, thermostat_id: thermostat.id, clamps },
+        })
       }
 
-      // Active schedules: update end time only if changed
-      for (const [startsAt, s] of existingByStart) {
-        if (s.status !== "active") continue
-        const w = wantedByStart.get(startsAt)
-        if (w && w.ends_at !== s.ends_at) {
-          result.actions.push({
-            type         : "update_end",
-            thermostat_id: thermostat.id,
-            booking_id   : s.booking_id,
-            starts_at    : s.starts_at,
-            ends_at      : w.ends_at,
-            reason       : "End time changed",
-            seam_schedule_id: s.seam_schedule_id ?? undefined,
-          })
-        }
-      }
-
-      // Create: wanted schedules not in DB
-      for (const [startsAt, w] of wantedByStart) {
-        if (!existingByStart.has(startsAt)) {
-          result.actions.push({
-            type         : "create",
-            thermostat_id: thermostat.id,
-            booking_id   : w.booking_id,
-            starts_at    : w.starts_at,
-            ends_at      : w.ends_at,
-            reason       : "New schedule",
-          })
-        }
-      }
-
-      // A schedule activates the "occupied" preset and falls back to "vacant", so the
-      // presets must be clamped on the device before any schedule is created.
-      let presetsReady = false
-      if (result.actions.some(a => a.thermostat_id === thermostat.id && a.type === "create")) {
-        const simulated = isDryRun || !provider
-        let clamps = planned.clamps
-        if (!isDryRun && provider) {
-          try {
-            clamps       = await provider.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams })
-            presetsReady = true
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err)
-            result.errors.push(`ensure_presets failed: ${msg}`)
-            await admin.from("sync_log").insert({
+      // A schedule activates the "occupied" preset and falls back to "vacant", so the presets
+      // must be on the device, and fit it, before any schedule is created. Runs at most once.
+      let prepared: boolean | null = null
+      const preparePresets = async (): Promise<boolean> => {
+        if (prepared !== null) return prepared
+        prepared = false
+        if (!live) return prepared
+        try {
+          await logClamps(await live.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams }))
+          prepared = true
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (err instanceof DeviceRefusedError) {
+            // Alert-worthy: this device is left without protection from the app until someone acts.
+            console.error(`[thermostat] device refused: property=${prop.id} thermostat=${thermostat.id} ${msg}`)
+            await (admin as any).from("thermostat_events").insert({
               property_id  : prop.id,
-              sync_type    : "thermostat_write",
-              status       : "error",
-              error_message: msg,
-              metadata     : { action: "ensure_presets", thermostat_id: thermostat.id },
+              thermostat_id: thermostat.id,
+              action       : "device_refused",
+              request      : presetParams,
+              response     : { error: msg, code: err.code, severity: "critical" },
+              source       : "cron",
             })
+            await logError("ensure_presets", msg, { device_refused: true, code: err.code, severity: "critical" })
+          } else {
+            await logError("ensure_presets", msg)
           }
         }
-        if (clamps.length > 0) {
-          result.clamps = clamps
-          await (admin as any).from("thermostat_events").insert({
-            property_id  : prop.id,
-            thermostat_id: thermostat.id,
-            action       : "setpoints_clamped",
-            request      : presetParams,
-            response     : { dry_run: simulated, clamps },
-            source       : "cron",
-          })
-          await admin.from("sync_log").insert({
-            property_id   : prop.id,
-            sync_type     : "thermostat_clamp",
-            status        : "success",
-            records_synced: 0,
-            metadata      : { dry_run: simulated, thermostat_id: thermostat.id, clamps },
-          })
+        return prepared
+      }
+
+      if (diff.creates.length > 0) {
+        if (live) await preparePresets()
+        else      await logClamps(planned.clamps)
+      }
+
+      const create = async (p: ThermostatProvider, action: ReconcileAction) => {
+        const seamId = await p.createSchedule({
+          device_id         : thermostat.seam_device_id,
+          climate_preset_key: "occupied",
+          starts_at         : action.starts_at,
+          ends_at           : action.ends_at,
+          name              : `Booking ${action.booking_id ?? ""}`,
+          limits,
+        })
+        const row = { seam_schedule_id: seamId, starts_at: action.starts_at, ends_at: action.ends_at, status: "planned" }
+        try {
+          await save("schedule", action.schedule_id
+            ? (admin as any).from("thermostat_schedules").update(row).eq("id", action.schedule_id)
+            : (admin as any).from("thermostat_schedules").insert({
+                property_id: prop.id, thermostat_id: thermostat.id, booking_id: action.booking_id, ...row,
+              }))
+        } catch (err) {
+          // Unrecorded, it would be created again on every run.
+          await p.deleteSchedule(seamId)
+          throw err
         }
+        return seamId
       }
 
       // Execute actions (or just log them in dry-run)
-      for (const action of result.actions) {
-        if (action.thermostat_id !== thermostat.id) continue
-
+      for (const action of actions) {
         const logEntry = {
           property_id  : prop.id,
           thermostat_id: thermostat.id,
@@ -379,7 +387,7 @@ export async function reconcileAll(
           source       : "cron" as const,
         }
 
-        if (isDryRun || !provider) {
+        if (!live) {
           // Dry-run: write planned event, no Seam call
           await (admin as any).from("thermostat_events").insert({
             ...logEntry,
@@ -395,6 +403,11 @@ export async function reconcileAll(
               ends_at      : action.ends_at,
               status       : "planned",
             })
+          } else if (!action.seam_schedule_id) {
+            // Only a planned row of our own. Rows for real schedules are left as the device has them.
+            await (admin as any).from("thermostat_schedules")
+              .update(action.type === "delete" ? { status: "cancelled" } : { ends_at: action.ends_at })
+              .eq("id", action.schedule_id)
           }
 
           // Log to sync_log per CONVENTIONS
@@ -412,36 +425,42 @@ export async function reconcileAll(
         // Live execution
         try {
           if (action.type === "create") {
-            if (!presetsReady) continue   // error already recorded above
-            const seamId = await provider.createSchedule({
-              device_id         : thermostat.seam_device_id,
-              climate_preset_key: "occupied",
-              starts_at         : action.starts_at,
-              ends_at           : action.ends_at,
-              name              : `Booking ${action.booking_id ?? ""}`,
-              limits,
-            })
-            await (admin as any).from("thermostat_schedules").insert({
-              property_id    : prop.id,
-              thermostat_id  : thermostat.id,
-              booking_id     : action.booking_id,
-              seam_schedule_id: seamId,
-              starts_at      : action.starts_at,
-              ends_at        : action.ends_at,
-              status         : "planned",
-            })
-            logEntry.response = { seam_schedule_id: seamId }
-          } else if (action.type === "delete" && action.seam_schedule_id) {
-            await provider.deleteSchedule(action.seam_schedule_id)
-            await (admin as any).from("thermostat_schedules")
+            if (!(await preparePresets())) continue   // error already recorded above
+            logEntry.response = { seam_schedule_id: await create(live, action) }
+          } else if (action.type === "delete") {
+            // Do not remove a stay's schedule when its replacement cannot be created.
+            const replaced = action.booking_id !== null &&
+              actions.some(a => a.type === "create" && a.booking_id === action.booking_id)
+            if (replaced && !(await preparePresets())) continue
+            if (action.seam_schedule_id) await live.deleteSchedule(action.seam_schedule_id)
+            await save("cancelled schedule", (admin as any).from("thermostat_schedules")
               .update({ status: "cancelled" })
-              .eq("seam_schedule_id", action.seam_schedule_id)
-            logEntry.response = { deleted: action.seam_schedule_id }
+              .eq("id", action.schedule_id))
+            logEntry.response = { deleted: action.seam_schedule_id ?? null }
           } else if (action.type === "update_end" && action.seam_schedule_id) {
-            await (admin as any).from("thermostat_schedules")
-              .update({ ends_at: action.ends_at })
-              .eq("seam_schedule_id", action.seam_schedule_id)
-            logEntry.response = { updated_ends_at: action.ends_at }
+            // Seam first: our row only changes once the device's schedule has.
+            try {
+              await live.updateScheduleEnd(action.seam_schedule_id, action.ends_at)
+              await save("new end time", (admin as any).from("thermostat_schedules")
+                .update({ ends_at: action.ends_at })
+                .eq("id", action.schedule_id))
+              logEntry.response = { updated_ends_at: action.ends_at }
+            } catch (err) {
+              if (!(err instanceof ScheduleNotUpdatableError)) throw err
+              if (!(await preparePresets())) continue   // keep the old schedule
+              await live.deleteSchedule(action.seam_schedule_id)
+              // If the create below fails, the next run sees a row that is not on the device and creates it.
+              await save("removed schedule", (admin as any).from("thermostat_schedules")
+                .update({ seam_schedule_id: null })
+                .eq("id", action.schedule_id))
+              const starts_at = iso(Math.max(new Date(action.starts_at).getTime(), now.getTime()))
+              logEntry.response = {
+                recreated       : true,
+                old_schedule_id : action.seam_schedule_id,
+                seam_schedule_id: await create(live, { ...action, starts_at }),
+                reason          : err.message,
+              }
+            }
           }
 
           await (admin as any).from("thermostat_events").insert(logEntry)
@@ -454,18 +473,11 @@ export async function reconcileAll(
           })
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          result.errors.push(`${action.type} failed: ${msg}`)
           await (admin as any).from("thermostat_events").insert({
             ...logEntry,
             response: { error: msg },
           })
-          await admin.from("sync_log").insert({
-            property_id  : prop.id,
-            sync_type    : "thermostat_write",
-            status       : "error",
-            error_message: msg,
-            metadata     : { action: action.type, thermostat_id: thermostat.id },
-          })
+          await logError(action.type, msg)
         }
       }
     }

@@ -1,9 +1,10 @@
 // In-memory provider for simulation. Never touches the network or a real device.
 
+import { assertPresetFitsDevice, buildDevicePresets, type DeviceCapabilities, type PresetMode } from "./capabilities"
 import { assertPresetWithinLimits, type Limits } from "./limits"
 import {
-  clampPresets,
   pollWithGetState,
+  ScheduleNotUpdatableError,
   type CreateScheduleParams,
   type DeviceState,
   type EnsurePresetsParams,
@@ -13,7 +14,15 @@ import {
   type ThermostatProvider,
 } from "./provider"
 
-type SimDevice = { state: DeviceState; presets: Map<string, { heat: number; cool: number }> }
+type SimPreset = { mode: PresetMode; heat: number | null; cool: number | null }
+type SimCaps   = Omit<DeviceCapabilities, "currentMode">
+type SimDevice = { state: DeviceState; presets: Map<string, SimPreset>; caps: SimCaps }
+
+const FULL_CAPS: SimCaps = {
+  canHeat: true, canCool: true, canAuto: true,
+  heatRange: { min: 45, max: 95 }, coolRange: { min: 45, max: 99 }, minGapF: 0,
+}
+export type SimSchedule = { device_id: string; preset: string; starts_at: string; ends_at: string }
 export type SimWrite = { op: string; device_id: string; detail: Record<string, unknown> }
 
 export class SimulatedThermostatProvider implements ThermostatProvider {
@@ -21,6 +30,10 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
   private nextId  = 1
   /** Everything that would have been written to a device. */
   readonly writes: SimWrite[] = []
+  /** Schedules currently on the simulated devices. */
+  readonly schedules = new Map<string, SimSchedule>()
+  /** Simulates a vendor that will not change an existing schedule. */
+  updatesSupported = true
 
   setDevice(id: string, patch: Partial<DeviceState> = {}) {
     const existing = this.devices.get(id)
@@ -36,12 +49,21 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
       is_heating                  : false,
       is_cooling                  : false,
     }
-    this.devices.set(id, { state: { ...base, ...patch }, presets: existing?.presets ?? new Map() })
+    this.devices.set(id, { state: { ...base, ...patch }, presets: existing?.presets ?? new Map(), caps: existing?.caps ?? FULL_CAPS })
+  }
+
+  setCapabilities(id: string, patch: Partial<SimCaps>) {
+    this.device(id).caps = { ...FULL_CAPS, ...patch }
+  }
+
+  private caps(id: string): DeviceCapabilities {
+    const d = this.device(id)
+    return { ...d.caps, currentMode: d.state.hvac_mode_setting }
   }
 
   /** Simulates a preset edited outside the app. */
   setRawPreset(id: string, key: string, setpoints: { heat: number; cool: number }) {
-    this.device(id).presets.set(key, setpoints)
+    this.device(id).presets.set(key, { mode: "heat_cool", ...setpoints })
   }
 
   private device(id: string): SimDevice {
@@ -65,7 +87,8 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
   }
 
   async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
-    const { occupied, vacant, clamps } = clampPresets(params)
+    const { presets, clamps } = buildDevicePresets(this.caps(params.device_id), params)
+    const [occupied, vacant]  = presets.map(({ mode, heat, cool }) => ({ mode, heat, cool }))
     const d = this.device(params.device_id)
     d.presets.set("occupied", occupied)
     d.presets.set("vacant", vacant)
@@ -76,6 +99,7 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
   private checkPreset(deviceId: string, key: string, limits: Limits) {
     const p = this.device(deviceId).presets.get(key)
     assertPresetWithinLimits(p ? { key, heat: p.heat, cool: p.cool } : null, limits)
+    assertPresetFitsDevice({ key, ...p! }, this.caps(deviceId))
   }
 
   async setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
@@ -89,10 +113,20 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
       op: "createSchedule", device_id: params.device_id,
       detail: { preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at },
     })
-    return `sim-schedule-${this.nextId++}`
+    const id = `sim-schedule-${this.nextId++}`
+    this.schedules.set(id, { device_id: params.device_id, preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at })
+    return id
+  }
+
+  async updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void> {
+    const s = this.schedules.get(seamScheduleId)
+    if (!s || !this.updatesSupported) throw new ScheduleNotUpdatableError(`cannot update ${seamScheduleId}`)
+    s.ends_at = endsAt
+    this.writes.push({ op: "updateScheduleEnd", device_id: s.device_id, detail: { seamScheduleId, ends_at: endsAt } })
   }
 
   async deleteSchedule(seamScheduleId: string): Promise<void> {
+    this.schedules.delete(seamScheduleId)
     this.writes.push({ op: "deleteSchedule", device_id: "", detail: { seamScheduleId } })
   }
 }

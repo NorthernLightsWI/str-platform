@@ -14,12 +14,14 @@ import { decideNotification, inQuietHours } from "../lib/alerts/notify"
 import { ALERT_TYPES } from "../lib/alerts/types"
 import { getOutdoorTempF } from "../lib/weather"
 import { ingestSeamEvent, pollThermostats } from "../lib/thermostat/ingest"
+import { buildDevicePresets, DeviceRefusedError, parseSeamCapabilities, type DeviceCapabilities } from "../lib/thermostat/capabilities"
 import { clampSetpoints, effectiveClimate, guardSettingEntry, validateClimate, LIMIT_KEYS } from "../lib/thermostat/limits"
 import { reconcileAll } from "../lib/thermostat/reconcile"
+import { diffSchedules } from "../lib/thermostat/schedule-plan"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
 import { SimulatedThermostatProvider } from "../lib/thermostat/simulated"
 import { localToUtc } from "../lib/thermostat/time"
-import type { DeviceState } from "../lib/thermostat/provider"
+import { ScheduleNotUpdatableError, type DeviceState } from "../lib/thermostat/provider"
 import { FakeSupabase } from "./lib/fake-supabase"
 
 // ── Safety: nothing may reach the network ────────────────────────────────────
@@ -418,7 +420,13 @@ async function clamping() {
   const sent: any[] = []
   let devicePresets: any[] = []
   const fake: any = {
-    devices: { get: async () => ({ properties: { available_climate_presets: devicePresets, min_heating_cooling_delta_fahrenheit: 5 } }) },
+    devices: { get: async () => ({
+      can_hvac_heat: true, can_hvac_cool: true, can_hvac_heat_cool: true,
+      properties: {
+        available_climate_presets: devicePresets, min_heating_cooling_delta_fahrenheit: 5, available_hvac_mode_settings: ["off", "heat", "cool", "heat_cool"],
+        min_heating_set_point_fahrenheit: 50, max_heating_set_point_fahrenheit: 90, min_cooling_set_point_fahrenheit: 50, max_cooling_set_point_fahrenheit: 90,
+      },
+    }) },
     thermostats: {
       createClimatePreset: async (b: any) => { sent.push(b) }, updateClimatePreset: async (b: any) => { sent.push(b) },
       setFallbackClimatePreset: async () => {}, activateClimatePreset: async (b: any) => { sent.push(b) },
@@ -432,7 +440,7 @@ async function clamping() {
   check("clamp", "seam.ts vacant 50/82", "55/82", body("vacant"))
   check("clamp", "seam.ts reports the clamps", "heat_limit_max,cool_limit_min,min_gap,freeze_floor", clamps.map(x => x.reason).join(","))
   sent.length = 0
-  devicePresets = [{ climate_preset_key: "occupied", heating_set_point_fahrenheit: 80, cooling_set_point_fahrenheit: 82 }]
+  devicePresets = [{ climate_preset_key: "occupied", hvac_mode_setting: "heat_cool", heating_set_point_fahrenheit: 80, cooling_set_point_fahrenheit: 82 }]
   check("clamp", "seam.ts schedule on 80°F preset", "refused", await rejects(() => seam.createSchedule(sched)))
   check("clamp", "seam.ts sent nothing after refusal", 0, sent.length)
 
@@ -475,6 +483,330 @@ async function clamping() {
     const w = world(); Object.assign(w.db.rows("properties")[0], patch)
     await reconcileAll(false, { admin: w.admin, provider: w.provider, now: NOW })
     check("reconcile", `${name} property is never written`, 0, w.provider.writes.length)
+  }
+}
+
+// ── Reconcile: stay changes, matching, idempotency ───────────────────────────
+/** Postgres returns timestamptz as +00:00, not .000Z. */
+function asPostgres(w: World) {
+  for (const s of w.db.rows("thermostat_schedules")) {
+    for (const k of ["starts_at", "ends_at"]) s[k] = new Date(s[k]).toISOString().replace(".000Z", "+00:00")
+  }
+}
+function stayWorld(patch: Record<string, unknown> = {}) {
+  const w = newWorld(); setting(w, "thermostat_automation_enabled", true)
+  addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1", patch)
+  w.db.add("property_operational_info", { property_id: "p1", check_in_time: "16:00:00", check_out_time: "11:00:00" })
+  return w
+}
+const addBooking = (w: World, arrival: string, departure: string, id?: string) =>
+  w.db.add("bookings", { ...(id && { id }), property_id: "p1", arrival, departure, status: "confirmed", is_block: false })
+/** One reconcile run: the actions it planned and the device writes it made. */
+async function reconcileAt(w: World, when: string, dry = false) {
+  w.provider.writes.length = 0
+  const [r] = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: new Date(when) })
+  asPostgres(w)
+  return { r, ops: w.provider.writes.map(x => x.op).join(",") || "none", acts: r.actions.map(a => a.type).join(",") || "none" }
+}
+const onDevice  = (w: World) => [...w.provider.schedules.values()].map(s => `${s.starts_at.slice(0, 16)}>${s.ends_at.slice(0, 16)}`).join(" ") || "none"
+const inDb      = (w: World) => w.db.rows("thermostat_schedules").filter(s => s.status === "planned").map(s => `${s.starts_at.slice(0, 16)}>${s.ends_at.slice(0, 16)}`).join(" ") || "none"
+const T0 = "2026-01-15T18:00:00Z"   // Thursday noon CST
+
+async function stayChanges() {
+  for (const [name, departure, end] of [["extended", "2026-01-22", "2026-01-22T17:00"], ["shortened", "2026-01-18", "2026-01-18T17:00"]]) {
+    for (const [phase, when] of [["before arrival", T0], ["mid-stay", "2026-01-17T18:00:00Z"]]) {
+      const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20")
+      await reconcileAt(w, T0)
+      b.departure = departure
+      const x = await reconcileAt(w, when)
+      check("stay change", `${name} ${phase}: sent to the device`, `updateScheduleEnd 2026-01-16T19:00>${end}`, `${x.ops} ${onDevice(w)}`)
+      check("stay change", `${name} ${phase}: database matches`, `2026-01-16T19:00>${end}`, inDb(w))
+      check("stay change", `${name} ${phase}: next run does nothing`, "none/none", await reconcileAt(w, when).then(y => `${y.acts}/${y.ops}`))
+    }
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.updatesSupported = false; b.departure = "2026-01-22"
+    const x = await reconcileAt(w, T0)
+    check("stay change", "vendor cannot update: recreated", "ensurePresets,deleteSchedule,createSchedule 2026-01-16T19:00>2026-01-22T17:00", `${x.ops} ${onDevice(w)}`)
+    check("stay change", "recreated: one row, right end", "2026-01-16T19:00>2026-01-22T17:00", inDb(w))
+    check("stay change", "recreated: next run does nothing", "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.updatesSupported = false; b.departure = "2026-01-22"
+    const x = await reconcileAt(w, "2026-01-17T18:00:00Z")
+    check("stay change", "recreated mid-stay starts now", "2026-01-17T18:00>2026-01-22T17:00 (0 errors)", `${onDevice(w)} (${x.r.errors.length} errors)`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.updatesSupported = false; w.provider.setCapabilities("dev-t1", { heatRange: { min: 61, max: 90 } }); b.departure = "2026-01-22"
+    const x = await reconcileAt(w, T0)
+    check("stay change", "cannot update and presets refused: old schedule kept", "none, 2026-01-16T19:00>2026-01-20T17:00, 1 error", `${x.ops}, ${onDevice(w)}, ${x.r.errors.length} error`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.updatesSupported = false; b.departure = "2026-01-22"
+    const create = w.provider.createSchedule.bind(w.provider)
+    w.provider.createSchedule = async () => { throw new Error("boom") }
+    await reconcileAt(w, T0)
+    w.provider.createSchedule = create
+    const x = await reconcileAt(w, T0)
+    check("stay change", "recreate failed halfway: next run repairs it", "ensurePresets,createSchedule 2026-01-16T19:00>2026-01-22T17:00", `${x.ops} ${onDevice(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    b.departure = "2026-01-22"
+    const update = w.provider.updateScheduleEnd.bind(w.provider)
+    w.provider.updateScheduleEnd = async () => { throw new Error("network down") }
+    const x = await reconcileAt(w, T0)
+    check("stay change", "update fails: not saved as done, not recreated", "none, 1 error, 2026-01-16T19:00>2026-01-20T17:00", `${x.ops}, ${x.r.errors.length} error, ${inDb(w)}`)
+    w.provider.updateScheduleEnd = update
+    check("stay change", "update is retried on the next run", "updateScheduleEnd", (await reconcileAt(w, T0)).ops)
+  }
+  for (const [name, departure, arrival] of [["same-day check-out before check-in", "2026-01-16", "2026-01-16"], ["departure before arrival", "2026-01-15", "2026-01-16"]]) {
+    const w = stayWorld(); addBooking(w, arrival, departure)
+    const x = await reconcileAt(w, T0)
+    check("stay change", `${name}: nothing sent, error logged`, "none/none, 1 error", `${x.acts}/${x.ops}, ${x.r.errors.length} error`)
+    const w2 = stayWorld(); const b = addBooking(w2, arrival, "2026-01-20"); await reconcileAt(w2, T0)
+    b.departure = departure
+    const y = await reconcileAt(w2, T0)
+    check("stay change", `existing stay becomes ${name}: schedule kept`, "none/none, 2026-01-16T19:00>2026-01-20T17:00", `${y.acts}/${y.ops}, ${onDevice(w2)}`)
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    w.db.rows("property_operational_info")[0].check_in_time = "4 PM"
+    const x = await reconcileAt(w, T0)
+    check("stay change", "unreadable check-in time: error, run survives", "none, 1 error", `${x.ops}, ${x.r.errors.length} error`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    b.departure = "2026-01-17"
+    const x = await reconcileAt(w, "2026-01-18T18:00:00Z")
+    check("stay change", "shortened to an end already past: removed", "deleteSchedule, device none", `${x.ops}, device ${onDevice(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20", "A"); addBooking(w, "2026-01-21", "2026-01-23", "B")
+    await reconcileAt(w, T0)
+    b.departure = "2026-01-22"   // now overlaps B, so both become one window
+    const x = await reconcileAt(w, T0)
+    check("stay change", "extended into the next stay: room is made first", "deleteSchedule,updateScheduleEnd 2026-01-16T19:00>2026-01-23T17:00", `${x.ops} ${onDevice(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    b.arrival = "2026-01-17"
+    const x = await reconcileAt(w, T0)
+    check("stay change", "start moved: old removed, new created", "ensurePresets,deleteSchedule,createSchedule 2026-01-17T19:00>2026-01-20T17:00", `${x.ops} ${onDevice(w)}`)
+    w.provider.setCapabilities("dev-t1", { heatRange: { min: 61, max: 90 } }); b.arrival = "2026-01-18"
+    const y = await reconcileAt(w, T0)
+    check("stay change", "start moved but device refused: old one kept", "none, 2026-01-17T19:00>2026-01-20T17:00", `${y.ops}, ${onDevice(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    b.status = "cancelled"
+    check("stay change", "cancelled booking is removed", "deleteSchedule", (await reconcileAt(w, T0)).ops)
+    check("stay change", "cancelled booking: next run does nothing", "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+  }
+}
+
+async function matching() {
+  const row = (id: string, start: string, end: string, seam: string | null = "s") => ({ id, booking_id: null, seam_schedule_id: seam, starts_at: start, ends_at: end })
+  const want = { start: Date.parse("2026-01-16T19:00:00Z"), end: Date.parse("2026-01-20T17:00:00Z"), booking_id: null }
+  const now  = Date.parse(T0)
+  for (const [s, e] of [
+    ["2026-01-16T19:00:00+00:00", "2026-01-20T17:00:00+00:00"], ["2026-01-16T19:00:00.000Z", "2026-01-20T17:00:00.000Z"],
+    ["2026-01-16 19:00:00+00", "2026-01-20 17:00:00+00"], ["2026-01-16T13:00:00-06:00", "2026-01-20T11:00:00-06:00"],
+  ]) {
+    const d = diffSchedules([row("1", s, e)], [want], { now, live: true })
+    check("matching", `${s} equals 19:00:00.000Z`, "0/0/0", `${d.creates.length}/${d.updates.length}/${d.deletes.length}`)
+  }
+  const off = diffSchedules([row("1", "2026-01-16T19:00:01+00:00", "2026-01-20T17:00:00+00:00")], [want], { now, live: true })
+  check("matching", "one second apart is a different start", "1 create, 1 delete", `${off.creates.length} create, ${off.deletes.length} delete`)
+  const dup = diffSchedules([row("dry", "2026-01-16T19:00:00+00:00", "2026-01-20T17:00:00+00:00", null), row("real", "2026-01-16T19:00:00Z", "2026-01-20T17:00:00Z")], [want], { now, live: true })
+  check("matching", "duplicate rows: the real schedule is kept", "0 creates, deletes dry", `${dup.creates.length} creates, deletes ${dup.deletes.map(d => d.id).join()}`)
+
+  // Unchanged bookings, hourly runs across whole stays, including both DST changes.
+  const run = async (name: string, from: string, hours: number, stays: [string, string][], expectedWrites: string) => {
+    const w = stayWorld(); stays.forEach(([a, d], i) => addBooking(w, a, d, `b${i}`))
+    const writes: string[] = []
+    let later = 0, errors = 0
+    for (let h = 0; h <= hours; h++) {
+      const x = await reconcileAt(w, new Date(Date.parse(from) + h * 3_600_000).toISOString())
+      errors += x.r.errors.length
+      if (h === 0) writes.push(x.ops); else later += x.r.actions.length + w.provider.writes.length
+    }
+    check("idempotent", `${name}: first run`, expectedWrites, writes[0])
+    check("idempotent", `${name}: ${hours} more hourly runs change nothing`, "0 changes, 0 errors", `${later} changes, ${errors} errors`)
+    return w
+  }
+  await run("one stay, before to after", "2026-01-15T18:00:00Z", 24 * 8, [["2026-01-16", "2026-01-20"]], "ensurePresets,createSchedule")
+  await run("spring DST 2026-03-08 mid-stay", "2026-03-05T18:00:00Z", 24 * 7, [["2026-03-06", "2026-03-10"]], "ensurePresets,createSchedule")
+  await run("check-in on spring DST day", "2026-03-06T18:00:00Z", 24 * 6, [["2026-03-08", "2026-03-10"]], "ensurePresets,createSchedule")
+  await run("fall DST 2026-11-01 mid-stay", "2026-10-29T18:00:00Z", 24 * 7, [["2026-10-30", "2026-11-03"]], "ensurePresets,createSchedule")
+  await run("check-out on fall DST day", "2026-10-29T18:00:00Z", 24 * 6, [["2026-10-30", "2026-11-01"]], "ensurePresets,createSchedule")
+  await run("back-to-back stays", "2026-01-15T18:00:00Z", 24 * 12, [["2026-01-16", "2026-01-20"], ["2026-01-20", "2026-01-24"]], "ensurePresets,createSchedule")
+  const two = await run("two separate stays", "2026-01-15T18:00:00Z", 24 * 12, [["2026-01-16", "2026-01-18"], ["2026-01-22", "2026-01-24"]], "ensurePresets,createSchedule,createSchedule")
+  check("idempotent", "finished schedules are closed, not deleted on the device", "done,done", two.db.rows("thermostat_schedules").map(s => s.status).join(","))
+
+  for (const [name, from, stay, expected] of [
+    ["spring", "2026-03-05T18:00:00Z", ["2026-03-07", "2026-03-09"], "2026-03-07T19:00>2026-03-09T16:00"],
+    ["fall", "2026-10-29T18:00:00Z", ["2026-10-31", "2026-11-02"], "2026-10-31T18:00>2026-11-02T17:00"],
+  ] as [string, string, [string, string], string][]) {
+    const w = stayWorld(); addBooking(w, stay[0], stay[1]); await reconcileAt(w, from)
+    check("matching", `${name} DST stay is 13:00 to 11:00 local`, expected, onDevice(w))
+  }
+  {
+    const w = stayWorld({ dry_run: true }); addBooking(w, "2026-01-16", "2026-01-20")
+    const a = await reconcileAt(w, T0), b = await reconcileAt(w, T0)
+    check("idempotent", "dry run twice: planned once, nothing sent", "create/none, none/none", `${a.acts}/${a.ops}, ${b.acts}/${b.ops}`)
+    w.db.rows("thermostat_settings")[0].dry_run = false
+    const c = await reconcileAt(w, T0)
+    check("matching", "dry run turned off: planned stay is really created", "ensurePresets,createSchedule, 1 row", `${c.ops}, ${w.db.rows("thermostat_schedules").length} row`)
+    check("idempotent", "dry run turned off: next run does nothing", "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+    const b0 = w.db.rows("bookings")[0]; b0.departure = "2026-01-22"
+    await reconcileAt(w, T0, true)
+    check("matching", "preview of a changed end leaves the real row alone", "2026-01-16T19:00>2026-01-20T17:00", inDb(w))
+    check("matching", "the live run after the preview still sends it", "updateScheduleEnd", (await reconcileAt(w, T0)).ops)
+  }
+  for (const table of ["visible_bookings", "visible_thermostat_schedules", "visible_property_operational_info"]) {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.writes.length = 0
+    const from = w.db.from.bind(w.db)
+    const broken: any = { from: (t: string) => {
+      const q = from(t)
+      if (t === table) q.then = (res: any) => Promise.resolve({ data: null, error: { message: "read failed" } }).then(res)
+      return q
+    } }
+    const r = await rejects(() => reconcileAll(false, { admin: broken, provider: w.provider, now: new Date(T0) }))
+    check("matching", `${table} cannot be read: stops, nothing deleted`, "refused, 0 writes", `${r}, ${w.provider.writes.length} writes`)
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    const from = w.db.from.bind(w.db)
+    const broken: any = { from: (t: string) => {
+      const q = from(t)
+      if (t === "thermostat_schedules") q.insert = () => ({ then: (res: any) => Promise.resolve({ error: { message: "insert failed" } }).then(res) })
+      return q
+    } }
+    await reconcileAll(false, { admin: broken, provider: w.provider, now: new Date(T0) })
+    check("matching", "schedule that cannot be recorded is removed again", "none", onDevice(w))
+  }
+}
+
+// ── Capability-aware presets ─────────────────────────────────────────────────
+async function capabilities() {
+  const full = { canHeat: true, canCool: true, canAuto: true, currentMode: "heat", heatRange: { min: 50, max: 90 }, coolRange: { min: 50, max: 90 }, minGapF: 0 }
+  const input = { occupied_heat: 68, occupied_cool: 74, vacant_heat: 58, vacant_cool: 82, freeze_floor: 55, limits: LIMITS, min_gap_f: 3 }
+  const build = (caps: Partial<typeof full> | Record<string, unknown>, inp: Record<string, unknown> = {}) => {
+    try {
+      const b = buildDevicePresets({ ...full, ...caps } as DeviceCapabilities, { ...input, ...inp } as any)
+      return `${b.mode} ${b.presets.map(p => `${p.heat ?? "-"}/${p.cool ?? "-"}`).join(" ")}`
+    } catch (e) { return e instanceof DeviceRefusedError ? `refused ${e.code}` : `error ${(e as Error).message.slice(0, 20)}` }
+  }
+  const heatOnly = { canCool: false, canAuto: false, coolRange: null }
+  const coolOnly = { canHeat: false, canAuto: false, heatRange: null }
+  check("caps", "auto device", "heat_cool 68/74 58/82", build({}))
+  check("caps", "device gap 10", "heat_cool 68/78 58/82", build({ minGapF: 10 }))
+  check("caps", "no auto, set to heat", "heat 68/- 58/-", build({ canAuto: false }))
+  check("caps", "no auto, set to cool", "cool -/74 -/82", build({ canAuto: false, currentMode: "cool" }))
+  check("caps", "no auto, off: not turned on", "refused no_mode", build({ canAuto: false, currentMode: "off" }))
+  check("caps", "no auto, 61F heat minimum, heat", "refused freeze_floor", build({ canAuto: false, heatRange: { min: 61, max: 88 } }))
+  check("caps", "no auto, 61F heat minimum, cool", "refused freeze_floor", build({ canAuto: false, currentMode: "cool", heatRange: { min: 61, max: 88 } }))
+  check("caps", "no auto, 61F heat minimum, off", "refused freeze_floor", build({ canAuto: false, currentMode: "off", heatRange: { min: 61, max: 88 } }))
+  check("caps", "61F minimum refused even when every setpoint fits", "refused freeze_floor", build({ heatRange: { min: 61, max: 88 } }, { vacant_heat: 65 }))
+  check("caps", "heat-only", "heat 68/- 58/-", build(heatOnly))
+  check("caps", "heat-only, vacant 40 raised to the floor", "heat 68/- 55/-", build(heatOnly, { vacant_heat: 40 }))
+  check("caps", "heat-only, configured floor 40 cannot go under 55", "heat 68/- 55/-", build(heatOnly, { vacant_heat: 40, freeze_floor: 40 }))
+  check("caps", "heat-only, floor 60 from settings", "heat 68/- 60/-", build(heatOnly, { freeze_floor: 60 }))
+  check("caps", "heat-only, minimum 56", "refused freeze_floor", build({ ...heatOnly, heatRange: { min: 56, max: 90 } }))
+  check("caps", "heat-only, minimum exactly 55", "heat 68/- 58/-", build({ ...heatOnly, heatRange: { min: 55, max: 90 } }))
+  check("caps", "cool-only", "cool -/74 -/82", build(coolOnly))
+  check("caps", "cool-only, 40 raised to the cool limit", "cool -/68 -/82", build(coolOnly, { occupied_cool: 40 }))
+  check("caps", "cool-only, limit 50 still held at the floor", "cool -/55 -/82", build(coolOnly, { occupied_cool: 40, limits: { heatMaxF: 72, coolMinF: 50 } }))
+  check("caps", "cool-only, heat setting does not move cool", "cool -/70 -/82", build(coolOnly, { occupied_heat: 72, occupied_cool: 70 }))
+  check("caps", "vacant cool 82 over the device's 80", "refused cool_range", build({ coolRange: { min: 50, max: 80 } }))
+  check("caps", "cool limit under the device's cool minimum", "refused cool_limit", build({ coolRange: { min: 70, max: 90 } }))
+  check("caps", "heat limit over the device's heat maximum", "refused heat_limit", build({ heatRange: { min: 50, max: 70 } }))
+  check("caps", "gap pushes cool over the device maximum", "refused cool_range", build({ minGapF: 25 }, { occupied_cool: 90 }))
+  check("caps", "range not reported", "refused no_heat_range", build({ heatRange: null }))
+  check("caps", "nothing reported (offline)", "refused no_capabilities", build({ canHeat: false, canCool: false, canAuto: false }))
+  check("caps", "NaN setpoint on a cool-only unit", "error Refusing to write no", build(coolOnly, { occupied_cool: NaN }))
+
+  // Parsing, with the shapes the Seam sandbox reports.
+  const dev = (flags: object, modes: string[] | undefined, mode: string, r = [50, 90, 50, 90]) => ({
+    ...flags,
+    properties: {
+      available_hvac_mode_settings: modes, current_climate_setting: { hvac_mode_setting: mode }, available_climate_presets: [] as any[],
+      min_heating_set_point_fahrenheit: r[0], max_heating_set_point_fahrenheit: r[1], min_cooling_set_point_fahrenheit: r[2], max_cooling_set_point_fahrenheit: r[3],
+    },
+  })
+  const T5     = dev({ can_hvac_heat: true, can_hvac_cool: true, can_hvac_heat_cool: true }, ["off", "cool", "heat", "heat_cool"], "heat")
+  const D62    = dev({ can_hvac_heat: true, can_hvac_cool: true }, ["off", "cool", "heat"], "off", [61, 88, 61, 88])
+  const T5Heat = dev({ can_hvac_heat: true, can_hvac_heat_cool: true }, ["off", "heat", "heat_cool"], "heat")
+  const T5Cool = dev({ can_hvac_cool: true, can_hvac_heat_cool: true }, ["off", "cool", "heat_cool"], "cool")
+  const sides  = (d: any) => { const c = parseSeamCapabilities(d); return [c.canHeat && "heat", c.canCool && "cool", c.canAuto && "auto"].filter(Boolean).join("+") || "none" }
+  check("caps", "parse T5", "heat+cool+auto", sides(T5))
+  check("caps", "parse D62 (no auto)", "heat+cool", sides(D62))
+  check("caps", "parse T5-Heat (lists heat_cool, has no cool)", "heat", sides(T5Heat))
+  check("caps", "parse T5-Cool (lists heat_cool, has no heat)", "cool", sides(T5Cool))
+  check("caps", "parse an offline device", "none", sides({ can_hvac_heat: false, can_hvac_cool: false, properties: {} }))
+
+  // seam.ts with a fake client: what each device would be sent.
+  const send = async (d: any, inp: Record<string, unknown> = {}) => {
+    const sent: any[] = []
+    const put = async (b: any) => { sent.push(b) }
+    const client: any = { devices: { get: async () => d }, thermostats: { createClimatePreset: put, updateClimatePreset: put, setFallbackClimatePreset: put, activateClimatePreset: put } }
+    const seam = new SeamThermostatProvider("fake", client)
+    const r = await rejects(() => seam.ensurePresets({ device_id: "d", ...input, ...inp } as any))
+    return `${r}: ${sent.filter(b => b.hvac_mode_setting).map(b => `${b.hvac_mode_setting} ${b.heating_set_point_fahrenheit ?? "-"}/${b.cooling_set_point_fahrenheit ?? "-"}`).join(", ") || "nothing"} (${sent.length} calls)`
+  }
+  check("caps", "seam.ts T5", "allowed: heat_cool 68/74, heat_cool 58/82 (3 calls)", await send(T5))
+  check("caps", "seam.ts D62 is sent nothing", "refused: nothing (0 calls)", await send(D62))
+  check("caps", "seam.ts T5-Heat", "allowed: heat 68/-, heat 58/- (3 calls)", await send(T5Heat))
+  check("caps", "seam.ts T5-Heat, vacant 40", "allowed: heat 68/-, heat 55/- (3 calls)", await send(T5Heat, { vacant_heat: 40 }))
+  check("caps", "seam.ts T5-Cool", "allowed: cool -/74, cool -/82 (3 calls)", await send(T5Cool))
+  const activate = async (d: any, preset: any) => {
+    d.properties.available_climate_presets = [{ climate_preset_key: "occupied", ...preset }]
+    const seam = new SeamThermostatProvider("fake", { devices: { get: async () => d }, thermostats: { activateClimatePreset: async () => {} } } as any)
+    return rejects(() => seam.setPreset("d", "occupied", LIMITS))
+  }
+  check("caps", "activate heat preset on a heat-only unit", "allowed", await activate(T5Heat, { hvac_mode_setting: "heat", heating_set_point_fahrenheit: 68 }))
+  check("caps", "activate heat_cool preset on a heat-only unit", "refused", await activate(T5Heat, { hvac_mode_setting: "heat_cool", heating_set_point_fahrenheit: 68, cooling_set_point_fahrenheit: 74 }))
+  check("caps", "activate heat preset under the floor", "refused", await activate(T5Heat, { hvac_mode_setting: "heat", heating_set_point_fahrenheit: 54 }))
+  check("caps", "activate cool preset under the limit", "refused", await activate(T5Cool, { hvac_mode_setting: "cool", cooling_set_point_fahrenheit: 60 }))
+  check("caps", "activate heat preset below the device minimum", "refused", await activate(D62, { hvac_mode_setting: "heat", heating_set_point_fahrenheit: 58 }))
+  check("caps", "activate a heat_cool preset with no heat value", "refused", await activate(T5, { hvac_mode_setting: "heat_cool", cooling_set_point_fahrenheit: 74 }))
+
+  const update = async (statusCode: number) => {
+    const seam = new SeamThermostatProvider("fake", { thermostats: { schedules: { update: async () => { throw Object.assign(new Error("x"), { statusCode }) } } } } as any)
+    try { await seam.updateScheduleEnd("s", "2026-01-20T17:00:00.000Z"); return "ok" } catch (e) { return e instanceof ScheduleNotUpdatableError ? "recreate" : "retry" }
+  }
+  for (const [code, expected] of [[400, "recreate"], [404, "recreate"], [401, "retry"], [429, "retry"], [500, "retry"]] as [number, string][]) {
+    check("stay change", `seam.ts update answered ${code}`, expected, await update(code))
+  }
+  let body: any
+  await new SeamThermostatProvider("fake", { thermostats: { schedules: { update: async (b: any) => { body = b } } } } as any).updateScheduleEnd("s1", "2026-01-20T17:00:00.000Z")
+  check("stay change", "seam.ts update sends only the id and the new end", '{"thermostat_schedule_id":"s1","ends_at":"2026-01-20T17:00:00.000Z"}', JSON.stringify(body))
+
+  // End to end.
+  for (const [name, caps, mode, expected] of [
+    ["no auto, 61F minimum", { canAuto: false, heatRange: { min: 61, max: 88 } }, "off", "none, device none, 1 error"],
+    ["heat-only", heatOnly, "heat", "ensurePresets,createSchedule, device 2026-01-16T19:00>2026-01-20T17:00, 0 error"],
+    ["cool-only", coolOnly, "cool", "ensurePresets,createSchedule, device 2026-01-16T19:00>2026-01-20T17:00, 0 error"],
+  ] as [string, any, string, string][]) {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    w.provider.setDevice("dev-t1", { hvac_mode_setting: mode }); w.provider.setCapabilities("dev-t1", caps)
+    const err = console.error; console.error = () => {}
+    const x = await reconcileAt(w, T0)
+    console.error = err
+    check("caps", `reconcile ${name}`, expected, `${x.ops}, device ${onDevice(w)}, ${x.r.errors.length} error`)
+    if (x.r.errors.length) {
+      const e = w.db.rows("thermostat_events").find(r => r.action === "device_refused")
+      const l = w.db.rows("sync_log").find(r => r.metadata?.device_refused)
+      check("caps", "refusal is logged as critical (event + sync_log)", "critical freeze_floor + error critical", `${e?.response.severity} ${e?.response.code} + ${l?.status} ${l?.metadata.severity}`)
+    } else {
+      check("idempotent", `reconcile ${name}: next run does nothing`, "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+    }
   }
 }
 
@@ -605,6 +937,9 @@ async function main() {
   await scope()
   await lifecycle()
   await clamping()
+  await stayChanges()
+  await matching()
+  await capabilities()
   await masterSwitch()
   freezeFloor()
   await ingestion()
