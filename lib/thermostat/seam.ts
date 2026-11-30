@@ -3,7 +3,7 @@ import { assertPresetFitsDevice, buildDevicePresets, parseSeamCapabilities } fro
 import { assertPresetWithinLimits, toNumOrNull, type Limits } from "./limits"
 import {
   pollWithGetState,
-  ScheduleNotUpdatableError,
+  ScheduleMissingError,
   type ThermostatProvider,
   type SeamDevice,
   type DeviceState,
@@ -11,6 +11,7 @@ import {
   type EnsurePresetsParams,
   type PollResult,
   type PresetClamp,
+  type ScheduleChange,
 } from "./provider"
 
 /** HTTP status of a Seam API error; null for network failures and anything else. */
@@ -103,18 +104,11 @@ export class SeamThermostatProvider implements ThermostatProvider {
     return schedule.thermostat_schedule_id
   }
 
-  async updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void> {
+  async updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void> {
     try {
-      await this.client.thermostats.schedules.update({
-        thermostat_schedule_id: seamScheduleId,
-        ends_at               : endsAt,
-      })
+      await this.client.thermostats.schedules.update({ thermostat_schedule_id: seamScheduleId, ...change })
     } catch (err) {
-      // Only a definite "no" leads to a recreate. Auth, rate-limit, server and network errors are retried next run.
-      const status = statusOf(err)
-      if (status === 400 || status === 404 || status === 409 || status === 422) {
-        throw new ScheduleNotUpdatableError(err instanceof Error ? err.message : String(err))
-      }
+      if (statusOf(err) === 404) throw new ScheduleMissingError(err instanceof Error ? err.message : String(err))
       throw err
     }
   }

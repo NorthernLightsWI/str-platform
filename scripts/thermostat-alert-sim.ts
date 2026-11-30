@@ -17,11 +17,11 @@ import { ingestSeamEvent, pollThermostats } from "../lib/thermostat/ingest"
 import { buildDevicePresets, DeviceRefusedError, parseSeamCapabilities, type DeviceCapabilities } from "../lib/thermostat/capabilities"
 import { clampSetpoints, effectiveClimate, guardSettingEntry, validateClimate, LIMIT_KEYS } from "../lib/thermostat/limits"
 import { reconcileAll } from "../lib/thermostat/reconcile"
-import { diffSchedules } from "../lib/thermostat/schedule-plan"
+import { diffSchedules, planWindows } from "../lib/thermostat/schedule-plan"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
 import { SimulatedThermostatProvider } from "../lib/thermostat/simulated"
 import { localToUtc } from "../lib/thermostat/time"
-import { ScheduleNotUpdatableError, type DeviceState } from "../lib/thermostat/provider"
+import { ScheduleMissingError, type DeviceState } from "../lib/thermostat/provider"
 import { FakeSupabase } from "./lib/fake-supabase"
 
 // ── Safety: nothing may reach the network ────────────────────────────────────
@@ -504,11 +504,12 @@ const addBooking = (w: World, arrival: string, departure: string, id?: string) =
 /** One reconcile run: the actions it planned and the device writes it made. */
 async function reconcileAt(w: World, when: string, dry = false) {
   w.provider.writes.length = 0
-  const [r] = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: new Date(when) })
+  w.provider.clock = Date.parse(when)
+  const [r] = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: new Date(when), sleep: async () => {} })
   asPostgres(w)
   return { r, ops: w.provider.writes.map(x => x.op).join(",") || "none", acts: r.actions.map(a => a.type).join(",") || "none" }
 }
-const onDevice  = (w: World) => [...w.provider.schedules.values()].map(s => `${s.starts_at.slice(0, 16)}>${s.ends_at.slice(0, 16)}`).join(" ") || "none"
+const onDevice  = (w: World) => [...w.provider.schedules.values()].sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map(s => `${s.starts_at.slice(0, 16)}>${s.ends_at.slice(0, 16)}`).join(" ") || "none"
 const inDb      = (w: World) => w.db.rows("thermostat_schedules").filter(s => s.status === "planned").map(s => `${s.starts_at.slice(0, 16)}>${s.ends_at.slice(0, 16)}`).join(" ") || "none"
 const T0 = "2026-01-15T18:00:00Z"   // Thursday noon CST
 
@@ -519,50 +520,216 @@ async function stayChanges() {
       await reconcileAt(w, T0)
       b.departure = departure
       const x = await reconcileAt(w, when)
-      check("stay change", `${name} ${phase}: sent to the device`, `updateScheduleEnd 2026-01-16T19:00>${end}`, `${x.ops} ${onDevice(w)}`)
+      check("stay change", `${name} ${phase}: sent to the device`, `updateSchedule 2026-01-16T19:00>${end}`, `${x.ops} ${onDevice(w)}`)
       check("stay change", `${name} ${phase}: database matches`, `2026-01-16T19:00>${end}`, inDb(w))
       check("stay change", `${name} ${phase}: next run does nothing`, "none/none", await reconcileAt(w, when).then(y => `${y.acts}/${y.ops}`))
     }
   }
+  const preset = async (w: World) => (await w.provider.getState("dev-t1")).active_climate_preset_key
+  const failed = (w: World) => w.db.rows("thermostat_events").filter(e => e.action === "write_failed")
+  const synced = (w: World) => w.db.rows("sync_log").filter(e => e.status === "error").length
+  const quiet  = async <T>(f: () => Promise<T>): Promise<T> => { const e = console.error; console.error = () => {}; try { return await f() } finally { console.error = e } }
+  const MID = "2026-01-17T18:00:00Z"
+  const atMin = (base: string, min: number) => new Date(Date.parse(base) + min * MIN).toISOString()
+  const broken = (w: World, op: "createSchedule" | "updateSchedule" | "deleteSchedule" | "ensurePresets", msg = "Thermostat schedules cannot overlap.") => {
+    const orig = w.provider[op]; let n = 0
+    ;(w.provider as any)[op] = async () => { n++; throw new Error(msg) }
+    return { calls: () => n, fix: () => { (w.provider as any)[op] = orig } }
+  }
+
+  // 1. Running schedules are ended, never deleted.
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    check("running", "stay under way is on the occupied preset", "occupied", await preset(w))
+    b.status = "cancelled"
+    const x = await reconcileAt(w, MID)
+    check("running", "cancelled while running: end set to now, not deleted", "end_now/updateSchedule, 2026-01-16T23:00>2026-01-17T18:00", `${x.acts}/${x.ops}, ${onDevice(w)}`)
+    check("running", "cancelled while running: on vacant, row done, 0 errors", "vacant, done, 0 errors", `${await preset(w)}, ${w.db.rows("thermostat_schedules")[0].status}, ${x.r.errors.length} errors`)
+    check("running", "cancelled while running: next run does nothing", "none/none", await reconcileAt(w, atMin(MID, 5)).then(y => `${y.acts}/${y.ops}`))
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    b.departure = "2026-01-17"   // check-out 11:00 CST = 17:00Z, already past at 18:00Z
+    const x = await reconcileAt(w, MID)
+    check("running", "early checkout: ended now, on vacant", "end_now/updateSchedule, vacant", `${x.acts}/${x.ops}, ${await preset(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    b.departure = "2026-01-18"
+    const x = await reconcileAt(w, MID)
+    check("running", "shortened to a later time: in place, still occupied", "update_end/updateSchedule, occupied", `${x.acts}/${x.ops}, ${await preset(w)}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    b.status = "cancelled"
+    const bad = broken(w, "updateSchedule", "network down")
+    const x = await quiet(() => reconcileAt(w, MID))
+    check("running", "end fails: schedule and row kept, critical logged", "1 error, 2026-01-16T23:00>2026-01-20T17:00, planned, critical", `${x.r.errors.length} error, ${onDevice(w)}, ${w.db.rows("thermostat_schedules")[0].status}, ${failed(w)[0]?.response.severity}`)
+    await quiet(() => reconcileAt(w, atMin(MID, 5)))
+    check("running", "end fails again: retried at once, logged once", "2 tries, 1 event, 1 sync_log", `${bad.calls()} tries, ${failed(w).length} event, ${synced(w)} sync_log`)
+    bad.fix()
+    const y = await reconcileAt(w, atMin(MID, 10))
+    check("running", "end works on the next run", "end_now, vacant, resolved", `${y.acts}, ${await preset(w)}, ${failed(w)[0].response.resolved_at ? "resolved" : "open"}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    b.status = "cancelled"; w.provider.fallsBack = false
+    const x = await quiet(() => reconcileAt(w, MID))
+    check("running", "device does not fall back: critical, row stays open", "1 error, critical, planned", `${x.r.errors.length} error, ${failed(w)[0]?.response.severity}, ${w.db.rows("thermostat_schedules")[0].status}`)
+    const y = await reconcileAt(w, atMin(MID, 5))
+    check("running", "not fallen back yet: only looked at again", "none/none, planned, 1 event", `${y.acts}/${y.ops}, ${w.db.rows("thermostat_schedules")[0].status}, ${failed(w).length} event`)
+    w.provider.setDevice("dev-t1", { active_climate_preset_key: "vacant" })
+    await reconcileAt(w, atMin(MID, 10))
+    check("running", "fallen back later: closed and resolved", "done, resolved", `${w.db.rows("thermostat_schedules")[0].status}, ${failed(w)[0].response.resolved_at ? "resolved" : "open"}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    b.arrival = "2026-01-18"   // postponed while the old schedule already runs
+    const x = await reconcileAt(w, MID)
+    check("running", "arrival postponed while running: ended, new one created", "end_now,create, 2026-01-16T23:00>2026-01-17T18:00 2026-01-18T19:00>2026-01-20T17:00, vacant", `${x.acts}, ${onDevice(w)}, ${await preset(w)}`)
+  }
   {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
-    w.provider.updatesSupported = false; b.departure = "2026-01-22"
+    b.status = "cancelled"
+    const x = await reconcileAt(w, "2026-01-16T18:59:00Z")   // starts in one minute
+    check("running", "cancelled just before its start: left for the next run", "none, 2026-01-16T19:00>2026-01-20T17:00", `${x.ops}, ${onDevice(w)}`)
+    const y = await reconcileAt(w, "2026-01-16T19:05:00Z")
+    check("running", "then ended as running", "end_now/updateSchedule", `${y.acts}/${y.ops}`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, "2026-01-16T23:00:00Z")
+    w.provider.schedules.clear(); b.status = "cancelled"; w.provider.setDevice("dev-t1", { active_climate_preset_key: "occupied" })
+    const x = await quiet(() => reconcileAt(w, MID))
+    check("running", "schedule already gone, unit still occupied: critical", "1 error, critical", `${x.r.errors.length} error, ${failed(w)[0]?.response.severity}`)
+  }
+
+  // 2. Touching and same-day stays.
+  {
+    const p = (warmupMinutes: number, stays: [string, string][], now = Date.parse(T0)) => planWindows(
+      stays.map(([arrival, departure], i) => ({ arrival, departure, booking_ids: [`b${i}`] })),
+      { checkIn: "16:00:00", checkOut: "11:00:00", tz: "America/Chicago", warmupMinutes, bufferMinutes: 0, now },
+    ).wanted.map(w => `${new Date(w.start).toISOString().slice(5, 16)}>${new Date(w.end).toISOString().slice(5, 16)}`).join(" ")
+    check("gap", "stays a day apart, 3h warm-up: untouched", "01-16T19:00>01-18T17:00 01-19T19:00>01-21T17:00", p(180, [["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]]))
+    check("gap", "29h warm-up touches exactly: earlier ends 2 min sooner", "01-15T17:00>01-18T16:58 01-18T17:00>01-21T17:00", p(1740, [["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]]))
+    check("gap", "30h warm-up: later keeps its full warm-up", "01-15T16:00>01-18T15:58 01-18T16:00>01-21T17:00", p(1800, [["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]]))
+    check("gap", "28h59m warm-up leaves 1 minute: widened to 2", "01-15T17:01>01-18T16:59 01-18T17:01>01-21T17:00", p(1739, [["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]]))
+    check("gap", "three touching stays", "01-15T16:00>01-17T15:58 01-17T16:00>01-19T15:58 01-19T16:00>01-21T17:00", p(1800, [["2026-01-16", "2026-01-17"], ["2026-01-18", "2026-01-19"], ["2026-01-20", "2026-01-21"]]))
+  }
+  {
+    const w = stayWorld({ warmup_minutes: 1800 }); addBooking(w, "2026-01-18", "2026-01-20", "A"); addBooking(w, "2026-01-21", "2026-01-23", "B")
     const x = await reconcileAt(w, T0)
-    check("stay change", "vendor cannot update: recreated", "ensurePresets,deleteSchedule,createSchedule 2026-01-16T19:00>2026-01-22T17:00", `${x.ops} ${onDevice(w)}`)
-    check("stay change", "recreated: one row, right end", "2026-01-16T19:00>2026-01-22T17:00", inDb(w))
-    check("stay change", "recreated: next run does nothing", "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+    check("gap", "touching stays: both accepted by the device", "create,create, 0 errors, 2026-01-17T16:00>2026-01-20T15:58 2026-01-20T16:00>2026-01-23T17:00", `${x.acts}, ${x.r.errors.length} errors, ${onDevice(w)}`)
+    let later = 0
+    for (let h = 1; h <= 24 * 9; h++) { const y = await reconcileAt(w, atMin(T0, h * 60)); later += y.r.actions.length + w.provider.writes.length + y.r.errors.length }
+    check("gap", "touching stays: 216 hourly runs change nothing", 0, later)
   }
   {
-    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
-    w.provider.updatesSupported = false; b.departure = "2026-01-22"
-    const x = await reconcileAt(w, "2026-01-17T18:00:00Z")
-    check("stay change", "recreated mid-stay starts now", "2026-01-17T18:00>2026-01-22T17:00 (0 errors)", `${onDevice(w)} (${x.r.errors.length} errors)`)
-  }
-  {
-    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
-    w.provider.updatesSupported = false; w.provider.setCapabilities("dev-t1", { heatRange: { min: 61, max: 90 } }); b.departure = "2026-01-22"
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-18", "2026-01-20", "B")
     const x = await reconcileAt(w, T0)
-    check("stay change", "cannot update and presets refused: old schedule kept", "none, 2026-01-16T19:00>2026-01-20T17:00, 1 error", `${x.ops}, ${onDevice(w)}, ${x.r.errors.length} error`)
+    check("gap", "same-day turnover: merged into one", "create, 2026-01-16T19:00>2026-01-20T17:00", `${x.acts}, ${onDevice(w)}`)
+    const a = w.db.rows("bookings")[0]; a.status = "cancelled"
+    const y = await reconcileAt(w, T0)
+    check("gap", "same-day turnover, first guest cancels: moved to the second", "move, 2026-01-18T19:00>2026-01-20T17:00", `${y.acts}, ${onDevice(w)}`)
   }
   {
-    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
-    w.provider.updatesSupported = false; b.departure = "2026-01-22"
-    const create = w.provider.createSchedule.bind(w.provider)
-    w.provider.createSchedule = async () => { throw new Error("boom") }
-    await reconcileAt(w, T0)
-    w.provider.createSchedule = create
+    const w = stayWorld(); const a = addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-20", "2026-01-22", "B"); await reconcileAt(w, T0)
+    a.departure = "2026-01-20"
     const x = await reconcileAt(w, T0)
-    check("stay change", "recreate failed halfway: next run repairs it", "ensurePresets,createSchedule 2026-01-16T19:00>2026-01-22T17:00", `${x.ops} ${onDevice(w)}`)
+    check("gap", "extended into a same-day turnover: merged", "delete,update_end, 2026-01-16T19:00>2026-01-22T17:00", `${x.acts}, ${onDevice(w)}`)
+    a.departure = "2026-01-18"
+    const y = await reconcileAt(w, T0)
+    check("gap", "and back again: shortened first, then created", "update_end,create, 2026-01-16T19:00>2026-01-18T17:00 2026-01-20T19:00>2026-01-22T17:00", `${y.acts}, ${onDevice(w)}`)
   }
+
+  // 3. Nothing is deleted because of an overlap or a failed write.
   {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    await w.provider.createSchedule({ device_id: "dev-t1", climate_preset_key: "occupied", starts_at: "2026-01-21T00:00:00.000Z", ends_at: "2026-01-21T06:00:00.000Z", limits: LIMITS })
     b.departure = "2026-01-22"
-    const update = w.provider.updateScheduleEnd.bind(w.provider)
-    w.provider.updateScheduleEnd = async () => { throw new Error("network down") }
     const x = await reconcileAt(w, T0)
-    check("stay change", "update fails: not saved as done, not recreated", "none, 1 error, 2026-01-16T19:00>2026-01-20T17:00", `${x.ops}, ${x.r.errors.length} error, ${inDb(w)}`)
-    w.provider.updateScheduleEnd = update
-    check("stay change", "update is retried on the next run", "updateScheduleEnd", (await reconcileAt(w, T0)).ops)
+    check("overlap", "extended into a schedule that is not ours: nothing deleted", "none, 1 error, 2026-01-16T19:00>2026-01-20T17:00 2026-01-21T00:00>2026-01-21T06:00", `${x.ops}, ${x.r.errors.length} error, ${onDevice(w)}`)
+    check("overlap", "our row still says what the device has", "2026-01-16T19:00>2026-01-20T17:00", inDb(w))
+    b.departure = "2026-01-20"
+    check("overlap", "change withdrawn: nothing to do", "none/none", await reconcileAt(w, atMin(T0, 5)).then(y => `${y.acts}/${y.ops}`))
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20"); w.provider.setDevice("dev-t1")
+    w.provider.setRawPreset("dev-t1", "occupied", { heat: 68, cool: 74 })
+    await w.provider.createSchedule({ device_id: "dev-t1", climate_preset_key: "occupied", starts_at: "2026-01-17T00:00:00.000Z", ends_at: "2026-01-17T06:00:00.000Z", limits: LIMITS })
+    const x = await reconcileAt(w, T0)
+    check("overlap", "create over a schedule that is not ours: it stays", "1 error, 2026-01-17T00:00>2026-01-17T06:00", `${x.r.errors.length} error, ${onDevice(w)}`)
+    const y = await reconcileAt(w, atMin(T0, 5))
+    check("back-off", "failed create: next run sends nothing, presets included", "none, 1 deferred, 0 errors", `${y.ops}, ${y.r.deferred.length} deferred, ${y.r.errors.length} errors`)
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    w.provider.schedules.clear(); b.departure = "2026-01-22"
+    const x = await reconcileAt(w, T0)
+    check("overlap", "schedule no longer exists: created again", "ensurePresets,createSchedule, 2026-01-16T19:00>2026-01-22T17:00, 1 row", `${x.ops}, ${onDevice(w)}, ${w.db.rows("thermostat_schedules").length} row`)
+    w.provider.schedules.clear(); b.departure = "2026-01-23"
+    const bad = broken(w, "createSchedule"); await reconcileAt(w, T0); bad.fix()
+    const y = await reconcileAt(w, atMin(T0, 60))
+    check("overlap", "creating it again fails: repaired at the next retry", "2026-01-16T19:00>2026-01-23T17:00", onDevice(w) + (y.r.errors.length ? " errors" : ""))
+  }
+  for (const [name, restoreWorks] of [["restored", true], ["cannot be restored either", false]] as [string, boolean][]) {
+    const w = stayWorld(); const a = addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-20", "2026-01-22", "B"); await reconcileAt(w, T0)
+    a.departure = "2026-01-20"   // merges with B: B's schedule goes, A's grows
+    const bad = broken(w, "updateSchedule"), bad2 = restoreWorks ? null : broken(w, "createSchedule")
+    await quiet(() => reconcileAt(w, T0))
+    check("overlap", `merge fails, next stay's schedule ${name}`, restoreWorks ? "2026-01-16T19:00>2026-01-18T17:00 2026-01-20T19:00>2026-01-22T17:00" : "2026-01-16T19:00>2026-01-18T17:00", onDevice(w))
+    if (restoreWorks) check("overlap", "restored stay is not deleted again while waiting", "none, 2 deferred", await reconcileAt(w, atMin(T0, 5)).then(y => `${y.ops}, ${y.r.deferred.length} deferred`))
+    bad.fix(); bad2?.fix()
+    const y = await reconcileAt(w, atMin(T0, restoreWorks ? 60 : 5))
+    check("overlap", `merge fails (${name}): ${restoreWorks ? "merged at the retry" : "fixed by the very next run"}`, "2026-01-16T19:00>2026-01-22T17:00", onDevice(w) + (y.r.errors.length ? " errors" : ""))
+  }
+
+  // 5. Back-off.
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    const bad = broken(w, "createSchedule", "Internal error (https://x.test/request/1)"), presets = { n: 0 }
+    const ensure = w.provider.ensurePresets.bind(w.provider)
+    w.provider.ensurePresets = async (p: any) => { presets.n++; return ensure(p) }
+    for (let m = 0; m < 180; m += 5) await reconcileAt(w, atMin(T0, m))
+    check("back-off", "create failing for 3h, run every 5 min", "4 creates, 4 preset writes", `${bad.calls()} creates, ${presets.n} preset writes`)
+    check("back-off", "the reason is logged once, attempts counted", "1 event, 1 sync_log, 4 attempts", `${failed(w).length} event, ${synced(w)} sync_log, ${failed(w)[0].response.attempts} attempts`)
+    bad.fix()
+    await reconcileAt(w, atMin(T0, 240))
+    check("back-off", "works again: created and resolved", "2026-01-16T19:00>2026-01-20T17:00 resolved", `${onDevice(w)} ${failed(w)[0].response.resolved_at ? "resolved" : "open"}`)
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    const bad = broken(w, "createSchedule")
+    for (let h = 0; h < 5; h++) await reconcileAt(w, new Date(Date.parse(T0) + h * 3_600_000 - h * 20_000).toISOString())
+    check("back-off", "hourly runs with jitter try every hour", 5, bad.calls())
+  }
+  {
+    const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
+    const bad = broken(w, "updateSchedule"); b.departure = "2026-01-22"
+    for (let m = 0; m < 50; m += 5) await reconcileAt(w, atMin(T0, m))
+    check("back-off", "update failing for 50 min: tried and logged once", "1 try, 1 event, 2026-01-16T19:00>2026-01-20T17:00", `${bad.calls()} try, ${failed(w).length} event, ${onDevice(w)}`)
+    b.departure = "2026-01-21"; bad.fix()
+    check("back-off", "the guest changes dates again: sent at once", "updateSchedule", (await reconcileAt(w, atMin(T0, 50))).ops)
+  }
+  {
+    const w = stayWorld(); const a = addBooking(w, "2026-01-16", "2026-01-18", "A"); await reconcileAt(w, T0)
+    const bad = broken(w, "updateSchedule"); a.departure = "2026-01-19"; await reconcileAt(w, T0)
+    addBooking(w, "2026-01-21", "2026-01-23", "B")
+    const x = await reconcileAt(w, atMin(T0, 5)); bad.fix()
+    check("back-off", "one stay waiting does not hold up another", "create, 1 deferred", `${x.acts}, ${x.r.deferred.length} deferred`)
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20"); w.provider.setCapabilities("dev-t1", { heatRange: { min: 61, max: 90 } })
+    await quiet(async () => { for (let m = 0; m < 50; m += 5) await reconcileAt(w, atMin(T0, m)) })
+    check("back-off", "refused device: logged once, not on every run", "1 device_refused, 1 sync_log", `${w.db.rows("thermostat_events").filter(e => e.action === "device_refused").length} device_refused, ${synced(w)} sync_log`)
+    w.provider.setCapabilities("dev-t1", {})
+    w.db.rows("thermostat_settings")[0].occupied_heat = 69
+    check("back-off", "settings changed: presets tried at once", "ensurePresets,createSchedule", (await reconcileAt(w, atMin(T0, 50))).ops)
+  }
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20")
+    const bad = broken(w, "createSchedule", "a"); await reconcileAt(w, T0); bad.fix()
+    const bad2 = broken(w, "createSchedule", "b"); await reconcileAt(w, atMin(T0, 60)); bad2.fix()
+    check("back-off", "a different reason is logged again", "a,b", failed(w).map(e => e.response.reason).join(","))
   }
   for (const [name, departure, arrival] of [["same-day check-out before check-in", "2026-01-16", "2026-01-16"], ["departure before arrival", "2026-01-15", "2026-01-16"]]) {
     const w = stayWorld(); addBooking(w, arrival, departure)
@@ -583,23 +750,29 @@ async function stayChanges() {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
     b.departure = "2026-01-17"
     const x = await reconcileAt(w, "2026-01-18T18:00:00Z")
-    check("stay change", "shortened to an end already past: removed", "deleteSchedule, device none", `${x.ops}, device ${onDevice(w)}`)
+    check("stay change", "shortened to an end already past: ended now", "end_now/updateSchedule, 2026-01-16T19:00>2026-01-18T18:00, on vacant", `${x.acts}/${x.ops}, ${onDevice(w)}, on ${await preset(w)}`)
   }
   {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20", "A"); addBooking(w, "2026-01-21", "2026-01-23", "B")
     await reconcileAt(w, T0)
     b.departure = "2026-01-22"   // now overlaps B, so both become one window
     const x = await reconcileAt(w, T0)
-    check("stay change", "extended into the next stay: room is made first", "deleteSchedule,updateScheduleEnd 2026-01-16T19:00>2026-01-23T17:00", `${x.ops} ${onDevice(w)}`)
+    check("stay change", "extended into the next stay: room is made first", "deleteSchedule,updateSchedule 2026-01-16T19:00>2026-01-23T17:00", `${x.ops} ${onDevice(w)}`)
   }
   {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
     b.arrival = "2026-01-17"
     const x = await reconcileAt(w, T0)
-    check("stay change", "start moved: old removed, new created", "ensurePresets,deleteSchedule,createSchedule 2026-01-17T19:00>2026-01-20T17:00", `${x.ops} ${onDevice(w)}`)
-    w.provider.setCapabilities("dev-t1", { heatRange: { min: 61, max: 90 } }); b.arrival = "2026-01-18"
+    check("stay change", "start moved: in place, nothing deleted", "move/updateSchedule 2026-01-17T19:00>2026-01-20T17:00", `${x.acts}/${x.ops} ${onDevice(w)}`)
+    check("stay change", "start moved: next run does nothing", "none/none", await reconcileAt(w, T0).then(y => `${y.acts}/${y.ops}`))
+    b.arrival = "2026-01-24"; b.departure = "2026-01-26"
+    check("stay change", "moved clear of its old dates: in place, nothing deleted", "move/updateSchedule 2026-01-24T19:00>2026-01-26T17:00", await reconcileAt(w, T0).then(z => `${z.acts}/${z.ops} ${onDevice(w)}`))
+    b.arrival = "2026-01-17"; b.departure = "2026-01-20"; await reconcileAt(w, T0)
+    const update = w.provider.updateSchedule; w.provider.updateSchedule = async () => { throw new Error("no") }
+    b.arrival = "2026-01-18"
     const y = await reconcileAt(w, T0)
-    check("stay change", "start moved but device refused: old one kept", "none, 2026-01-17T19:00>2026-01-20T17:00", `${y.ops}, ${onDevice(w)}`)
+    w.provider.updateSchedule = update
+    check("stay change", "start move refused: old one kept", "none, 2026-01-17T19:00>2026-01-20T17:00, 1 error", `${y.ops}, ${onDevice(w)}, ${y.r.errors.length} error`)
   }
   {
     const w = stayWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
@@ -611,7 +784,7 @@ async function stayChanges() {
 
 async function matching() {
   const row = (id: string, start: string, end: string, seam: string | null = "s") => ({ id, booking_id: null, seam_schedule_id: seam, starts_at: start, ends_at: end })
-  const want = { start: Date.parse("2026-01-16T19:00:00Z"), end: Date.parse("2026-01-20T17:00:00Z"), booking_id: null }
+  const want = { start: Date.parse("2026-01-16T19:00:00Z"), end: Date.parse("2026-01-20T17:00:00Z"), booking_id: null, booking_ids: [] as string[] }
   const now  = Date.parse(T0)
   for (const [s, e] of [
     ["2026-01-16T19:00:00+00:00", "2026-01-20T17:00:00+00:00"], ["2026-01-16T19:00:00.000Z", "2026-01-20T17:00:00.000Z"],
@@ -621,7 +794,7 @@ async function matching() {
     check("matching", `${s} equals 19:00:00.000Z`, "0/0/0", `${d.creates.length}/${d.updates.length}/${d.deletes.length}`)
   }
   const off = diffSchedules([row("1", "2026-01-16T19:00:01+00:00", "2026-01-20T17:00:00+00:00")], [want], { now, live: true })
-  check("matching", "one second apart is a different start", "1 create, 1 delete", `${off.creates.length} create, ${off.deletes.length} delete`)
+  check("matching", "one second apart is a different start: moved", "1 move, 0 creates, 0 deletes", `${off.updates.filter(u => u.move).length} move, ${off.creates.length} creates, ${off.deletes.length} deletes`)
   const dup = diffSchedules([row("dry", "2026-01-16T19:00:00+00:00", "2026-01-20T17:00:00+00:00", null), row("real", "2026-01-16T19:00:00Z", "2026-01-20T17:00:00Z")], [want], { now, live: true })
   check("matching", "duplicate rows: the real schedule is kept", "0 creates, deletes dry", `${dup.creates.length} creates, deletes ${dup.deletes.map(d => d.id).join()}`)
 
@@ -666,7 +839,7 @@ async function matching() {
     const b0 = w.db.rows("bookings")[0]; b0.departure = "2026-01-22"
     await reconcileAt(w, T0, true)
     check("matching", "preview of a changed end leaves the real row alone", "2026-01-16T19:00>2026-01-20T17:00", inDb(w))
-    check("matching", "the live run after the preview still sends it", "updateScheduleEnd", (await reconcileAt(w, T0)).ops)
+    check("matching", "the live run after the preview still sends it", "updateSchedule", (await reconcileAt(w, T0)).ops)
   }
   for (const table of ["visible_bookings", "visible_thermostat_schedules", "visible_property_operational_info"]) {
     const w = stayWorld(); addBooking(w, "2026-01-16", "2026-01-20"); await reconcileAt(w, T0)
@@ -779,13 +952,13 @@ async function capabilities() {
 
   const update = async (statusCode: number) => {
     const seam = new SeamThermostatProvider("fake", { thermostats: { schedules: { update: async () => { throw Object.assign(new Error("x"), { statusCode }) } } } } as any)
-    try { await seam.updateScheduleEnd("s", "2026-01-20T17:00:00.000Z"); return "ok" } catch (e) { return e instanceof ScheduleNotUpdatableError ? "recreate" : "retry" }
+    try { await seam.updateSchedule("s", { ends_at: "2026-01-20T17:00:00.000Z" }); return "ok" } catch (e) { return e instanceof ScheduleMissingError ? "recreate" : "retry" }
   }
-  for (const [code, expected] of [[400, "recreate"], [404, "recreate"], [401, "retry"], [429, "retry"], [500, "retry"]] as [number, string][]) {
+  for (const [code, expected] of [[400, "retry"], [409, "retry"], [404, "recreate"], [401, "retry"], [429, "retry"], [500, "retry"]] as [number, string][]) {
     check("stay change", `seam.ts update answered ${code}`, expected, await update(code))
   }
   let body: any
-  await new SeamThermostatProvider("fake", { thermostats: { schedules: { update: async (b: any) => { body = b } } } } as any).updateScheduleEnd("s1", "2026-01-20T17:00:00.000Z")
+  await new SeamThermostatProvider("fake", { thermostats: { schedules: { update: async (b: any) => { body = b } } } } as any).updateSchedule("s1", { ends_at: "2026-01-20T17:00:00.000Z" })
   check("stay change", "seam.ts update sends only the id and the new end", '{"thermostat_schedule_id":"s1","ends_at":"2026-01-20T17:00:00.000Z"}', JSON.stringify(body))
 
   // End to end.

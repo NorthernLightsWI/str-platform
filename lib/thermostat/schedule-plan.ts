@@ -5,7 +5,16 @@
 import { localToUtc } from "./time"
 
 export type StayWindow   = { arrival: string; departure: string; booking_ids: string[] }
-export type Wanted       = { start: number; end: number; booking_id: string | null }
+export type Wanted       = { start: number; end: number; booking_id: string | null; booking_ids: string[] }
+
+/**
+ * Seam refuses schedules that touch (one ends exactly when the next starts); a one-minute gap is
+ * accepted. Two minutes leaves a margin.
+ */
+export const SCHEDULE_GAP_MS = 2 * 60_000
+/** A schedule this close to starting is left alone: it may be running by the time a delete arrives. */
+const STARTING_SOON_MS = 2 * 60_000
+
 export type PlanProblem  = { booking_ids: string[]; message: string }
 export type ExistingRow  = {
   id              : string
@@ -17,9 +26,10 @@ export type ExistingRow  = {
 
 export type ScheduleDiff<R extends ExistingRow> = {
   finished : R[]                             // already over: bookkeeping only, nothing to send
-  deletes  : R[]
-  updates  : { row: R; wanted: Wanted }[]    // same stay, different end
-  creates  : { wanted: Wanted; row: R | null }[]   // row = planned in a dry run, never sent
+  deletes  : R[]                             // not started and no stay needs it
+  ends     : R[]                             // running and no stay needs it
+  updates  : { row: R; wanted: Wanted; move: boolean }[]   // same stay, other end (move: other start too)
+  creates  : { wanted: Wanted; row: R | null }[]           // row = planned in a dry run, never sent
 }
 
 /** Milliseconds since epoch for any ISO format, or NaN. */
@@ -50,9 +60,8 @@ export function planWindows(
   windows: StayWindow[],
   o: { checkIn: string; checkOut: string; tz: string; warmupMinutes: number; bufferMinutes: number; now: number },
 ): { wanted: Wanted[]; problems: PlanProblem[] } {
-  const wanted  : Wanted[]      = []
+  const all     : Wanted[]      = []
   const problems: PlanProblem[] = []
-  let prevEnd: number | null = null
 
   for (const w of windows) {
     let checkIn: number, checkOut: number
@@ -70,15 +79,23 @@ export function planWindows(
       continue
     }
 
-    const end   = checkOut + o.bufferMinutes * 60_000
-    let   start = checkIn  - o.warmupMinutes * 60_000
-    if (prevEnd !== null && start < prevEnd) start = prevEnd   // never overlap the previous schedule
-    if (end <= o.now || end <= start) continue                 // over, or fully covered by the previous one
-
-    wanted.push({ start, end, booking_id: w.booking_ids[0] ?? null })
-    prevEnd = end
+    all.push({
+      start      : checkIn  - o.warmupMinutes * 60_000,
+      end        : checkOut + o.bufferMinutes * 60_000,
+      booking_id : w.booking_ids[0] ?? null,
+      booking_ids: w.booking_ids,
+    })
   }
-  return { wanted, problems }
+
+  // Keep the gap by ending the earlier schedule sooner, never by cutting the later stay's warm-up.
+  // An earlier one left with no time at all is fully covered by the later one.
+  const spaced: Wanted[] = []
+  for (const w of all.reverse()) {
+    const next = spaced[0]
+    const end  = next ? Math.min(w.end, next.start - SCHEDULE_GAP_MS) : w.end
+    if (end > w.start) spaced.unshift({ ...w, end })
+  }
+  return { wanted: spaced.filter(w => w.end > o.now), problems }
 }
 
 export function diffSchedules<R extends ExistingRow>(
@@ -107,11 +124,24 @@ export function diffSchedules<R extends ExistingRow>(
   // have dropped out of the window), so a running schedule belongs to the running stay.
   for (const w of wanted) if (!pairs.has(w) && w.start <= now) take(w, r => ms(r.starts_at) <= now)
 
-  const diff: ScheduleDiff<R> = { finished, deletes: [...unused], updates: [], creates: [] }
+  // A stay whose start moved keeps its schedule, which is moved in place: deleting it first would
+  // leave the stay with nothing if the new one failed. Matched by booking, else by overlap.
+  const pending = (r: R) => ms(r.starts_at) > now
+  for (const w of wanted) if (!pairs.has(w)) take(w, r => pending(r) && !!r.booking_id && w.booking_ids.includes(r.booking_id))
+  for (const w of wanted) if (!pairs.has(w)) take(w, r => pending(r) && ms(r.starts_at) <= w.end && w.start <= ms(r.ends_at))
+
+  const diff: ScheduleDiff<R> = {
+    finished,
+    deletes: [...unused].filter(r => ms(r.starts_at) > now + (live ? STARTING_SOON_MS : 0)),
+    ends   : [...unused].filter(r => ms(r.starts_at) <= now),
+    updates: [],
+    creates: [],
+  }
   for (const w of wanted) {
     const row = pairs.get(w) ?? null
-    if (!row || (live && !row.seam_schedule_id)) diff.creates.push({ wanted: w, row })
-    else if (ms(row.ends_at) !== w.end)          diff.updates.push({ row, wanted: w })
+    if (!row || (live && !row.seam_schedule_id)) { diff.creates.push({ wanted: w, row }); continue }
+    const move = pending(row) && ms(row.starts_at) !== w.start
+    if (move || ms(row.ends_at) !== w.end) diff.updates.push({ row, wanted: w, move })
   }
   return diff
 }

@@ -42,13 +42,15 @@ export type EnsurePresetsParams = PresetInput & { device_id: string }
 
 export type { PresetClamp }
 
-/** The vendor has no such schedule or will not change it; the caller should recreate it. */
-export class ScheduleNotUpdatableError extends Error {
+/** The vendor has no such schedule (any more). */
+export class ScheduleMissingError extends Error {
   constructor(message: string) {
     super(message)
-    this.name = "ScheduleNotUpdatableError"
+    this.name = "ScheduleMissingError"
   }
 }
+
+export type ScheduleChange = { starts_at?: string; ends_at: string }   // ISO 8601
 
 export interface ThermostatProvider {
   listDevices(): Promise<SeamDevice[]>
@@ -62,9 +64,12 @@ export interface ThermostatProvider {
   ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
   setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
   createSchedule(params: CreateScheduleParams): Promise<string>   // returns seam_schedule_id
-  /** Throws ScheduleNotUpdatableError when the schedule has to be recreated instead. */
-  updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void>
-  /** A schedule that is already gone counts as deleted. */
+  /** Changes a schedule in place. Throws ScheduleMissingError if it does not exist. */
+  updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void>
+  /**
+   * Only for schedules that have not started: deleting a running one leaves the device on its
+   * settings. A schedule that is already gone counts as deleted.
+   */
   deleteSchedule(seamScheduleId: string): Promise<void>
 }
 

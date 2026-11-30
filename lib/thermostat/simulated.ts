@@ -4,12 +4,13 @@ import { assertPresetFitsDevice, buildDevicePresets, type DeviceCapabilities, ty
 import { assertPresetWithinLimits, type Limits } from "./limits"
 import {
   pollWithGetState,
-  ScheduleNotUpdatableError,
+  ScheduleMissingError,
   type CreateScheduleParams,
   type DeviceState,
   type EnsurePresetsParams,
   type PollResult,
   type PresetClamp,
+  type ScheduleChange,
   type SeamDevice,
   type ThermostatProvider,
 } from "./provider"
@@ -32,8 +33,29 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
   readonly writes: SimWrite[] = []
   /** Schedules currently on the simulated devices. */
   readonly schedules = new Map<string, SimSchedule>()
-  /** Simulates a vendor that will not change an existing schedule. */
-  updatesSupported = true
+  /** Simulated time. Schedules take effect against it. */
+  clock = 0
+  /** False simulates a device that does not follow when a schedule ends. */
+  fallsBack = true
+
+  /** Seam's behaviour: touching counts as overlapping, finished schedules included. */
+  private assertFree(deviceId: string, starts: string, ends: string, except?: string) {
+    const s = Date.parse(starts), e = Date.parse(ends)
+    if (!(s < e)) throw new Error("Internal server error")
+    for (const [id, x] of this.schedules) {
+      if (id === except || x.device_id !== deviceId) continue
+      if (s <= Date.parse(x.ends_at) && Date.parse(x.starts_at) <= e) throw new Error("Thermostat schedules cannot overlap.")
+    }
+  }
+
+  /** Put the device on the running schedule's preset, or on the fallback when one was just ended. */
+  private follow(deviceId: string, ended: boolean) {
+    const running = [...this.schedules.values()].find(s =>
+      s.device_id === deviceId && Date.parse(s.starts_at) <= this.clock && this.clock < Date.parse(s.ends_at))
+    const d = this.device(deviceId)
+    if (running) d.state.active_climate_preset_key = running.preset
+    else if (ended && this.fallsBack) d.state.active_climate_preset_key = "vacant"
+  }
 
   setDevice(id: string, patch: Partial<DeviceState> = {}) {
     const existing = this.devices.get(id)
@@ -113,16 +135,21 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
       op: "createSchedule", device_id: params.device_id,
       detail: { preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at },
     })
+    this.assertFree(params.device_id, params.starts_at, params.ends_at)
     const id = `sim-schedule-${this.nextId++}`
     this.schedules.set(id, { device_id: params.device_id, preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at })
+    this.follow(params.device_id, false)
     return id
   }
 
-  async updateScheduleEnd(seamScheduleId: string, endsAt: string): Promise<void> {
+  async updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void> {
     const s = this.schedules.get(seamScheduleId)
-    if (!s || !this.updatesSupported) throw new ScheduleNotUpdatableError(`cannot update ${seamScheduleId}`)
-    s.ends_at = endsAt
-    this.writes.push({ op: "updateScheduleEnd", device_id: s.device_id, detail: { seamScheduleId, ends_at: endsAt } })
+    if (!s) throw new ScheduleMissingError("Thermostat schedule not found")
+    this.assertFree(s.device_id, change.starts_at ?? s.starts_at, change.ends_at, seamScheduleId)
+    const wasRunning = Date.parse(s.starts_at) <= this.clock && this.clock < Date.parse(s.ends_at)
+    Object.assign(s, change)
+    this.writes.push({ op: "updateSchedule", device_id: s.device_id, detail: { seamScheduleId, ...change } })
+    this.follow(s.device_id, wasRunning)
   }
 
   async deleteSchedule(seamScheduleId: string): Promise<void> {
