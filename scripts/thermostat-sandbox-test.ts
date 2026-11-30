@@ -59,7 +59,6 @@ To run this test:
   console.log(SEP)
   console.log("Seam Sandbox End-to-End Test")
   console.log(SEP)
-  console.log(`API key: ${apiKey.slice(0, 16)}…`)
 
   const raw      = new Seam(apiKey)
   const provider = new SeamThermostatProvider(apiKey)
