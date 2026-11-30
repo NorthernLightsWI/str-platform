@@ -52,6 +52,21 @@ export class ScheduleMissingError extends Error {
 
 export type ScheduleChange = { starts_at?: string; ends_at: string }   // ISO 8601
 
+export type DeviceSchedule = {
+  seam_schedule_id: string
+  name            : string | null
+  preset          : string
+  starts_at       : string
+  ends_at         : string
+}
+
+/** Names what we create, so a schedule whose id was never recorded can be recognised. */
+export const scheduleName = (bookingId: string | null) => `Booking ${bookingId ?? ""}`
+/** The booking id in one of our schedule names ("" = none), or null if it is not ours. */
+export function bookingOfSchedule(s: DeviceSchedule): string | null {
+  return s.preset === "occupied" && s.name?.startsWith("Booking ") ? s.name.slice("Booking ".length) : null
+}
+
 export interface ThermostatProvider {
   listDevices(): Promise<SeamDevice[]>
   getState(deviceId: string): Promise<DeviceState>
@@ -64,6 +79,8 @@ export interface ThermostatProvider {
   ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
   setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
   createSchedule(params: CreateScheduleParams): Promise<string>   // returns seam_schedule_id
+  /** Read-only: every schedule on the device. */
+  listSchedules(deviceId: string): Promise<DeviceSchedule[]>
   /** Changes a schedule in place. Throws ScheduleMissingError if it does not exist. */
   updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void>
   /**

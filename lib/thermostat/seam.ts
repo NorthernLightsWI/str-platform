@@ -11,6 +11,7 @@ import {
   type EnsurePresetsParams,
   type PollResult,
   type PresetClamp,
+  type DeviceSchedule,
   type ScheduleChange,
 } from "./provider"
 
@@ -102,6 +103,17 @@ export class SeamThermostatProvider implements ThermostatProvider {
       max_override_period_minutes: null,  // unlimited manual override
     })
     return schedule.thermostat_schedule_id
+  }
+
+  async listSchedules(deviceId: string): Promise<DeviceSchedule[]> {
+    const list = await this.client.thermostats.schedules.list({ device_id: deviceId })
+    return list.map(s => ({
+      seam_schedule_id: s.thermostat_schedule_id,
+      name            : s.name ?? null,
+      preset          : s.climate_preset_key,
+      starts_at       : s.starts_at,
+      ends_at         : s.ends_at,
+    }))
   }
 
   async updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void> {

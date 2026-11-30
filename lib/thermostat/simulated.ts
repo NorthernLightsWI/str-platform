@@ -10,6 +10,7 @@ import {
   type EnsurePresetsParams,
   type PollResult,
   type PresetClamp,
+  type DeviceSchedule,
   type ScheduleChange,
   type SeamDevice,
   type ThermostatProvider,
@@ -23,7 +24,7 @@ const FULL_CAPS: SimCaps = {
   canHeat: true, canCool: true, canAuto: true,
   heatRange: { min: 45, max: 95 }, coolRange: { min: 45, max: 99 }, minGapF: 0,
 }
-export type SimSchedule = { device_id: string; preset: string; starts_at: string; ends_at: string }
+export type SimSchedule = { name: string | null; device_id: string; preset: string; starts_at: string; ends_at: string }
 export type SimWrite = { op: string; device_id: string; detail: Record<string, unknown> }
 
 export class SimulatedThermostatProvider implements ThermostatProvider {
@@ -137,9 +138,15 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
     })
     this.assertFree(params.device_id, params.starts_at, params.ends_at)
     const id = `sim-schedule-${this.nextId++}`
-    this.schedules.set(id, { device_id: params.device_id, preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at })
+    this.schedules.set(id, { name: params.name ?? null, device_id: params.device_id, preset: params.climate_preset_key, starts_at: params.starts_at, ends_at: params.ends_at })
     this.follow(params.device_id, false)
     return id
+  }
+
+  async listSchedules(deviceId: string): Promise<DeviceSchedule[]> {
+    return [...this.schedules].filter(([, s]) => s.device_id === deviceId).map(([id, s]) => ({
+      seam_schedule_id: id, name: s.name, preset: s.preset, starts_at: s.starts_at, ends_at: s.ends_at,
+    }))
   }
 
   async updateSchedule(seamScheduleId: string, change: ScheduleChange): Promise<void> {
