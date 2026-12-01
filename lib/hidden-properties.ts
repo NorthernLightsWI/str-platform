@@ -36,3 +36,12 @@ export function parseHiddenIds(raw: unknown): Set<string> {
   }
   return new Set()
 }
+
+/** How many recurring maintenance items belong to hidden listings. A count only, for the "not shown" note. */
+export async function countRecurringOnHidden(): Promise<number> {
+  const { count } = await (createAdminClient() as any)
+    .from("recurring_maintenance")
+    .select("id, properties!inner(is_hidden)", { count: "exact", head: true })
+    .eq("properties.is_hidden", true)
+  return count ?? 0
+}

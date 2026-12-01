@@ -15,10 +15,10 @@ import {
   addVendorContact,
   updateVendorContact,
   deleteVendorContact,
-  addRecurringItem,
-  markRecurringComplete,
-  deleteRecurringItem,
 } from "@/app/actions/property-info"
+import { addRecurringItem, markRecurringComplete, updateRecurringInterval } from "@/app/actions/recurring"
+import { DeleteButton, DoneForm, IntervalInput, UndoButton } from "@/components/operations/recurring/done-form"
+import { dueStatus, RECURRING_PRESETS, type DueStatus } from "@/lib/recurring"
 import { ClimateSection, type PropertyClimate } from "./climate-section"
 import { compressImage, uploadPropertyPhoto } from "@/lib/image-upload"
 
@@ -56,9 +56,11 @@ export type RecurringItem = {
   interval_days      : number
   last_completed_date: string | null
   last_completed_by  : string | null
-  next_due_date      : string | null
+  next_due_date      : string
   notes              : string | null
   filter_size        : string | null
+  lastHistoryId      : string | null   // most recent completion, for undo
+  ownerName          : string | null   // another listing of the group it belongs to
   created_at         : string
   updated_at         : string
 }
@@ -128,16 +130,6 @@ function nextDayOccurrence(dayName: string | null): string | null {
   const next = new Date(today)
   next.setDate(next.getDate() + daysLeft)
   return next.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })
-}
-
-function getStatus(nextDueDate: string | null): "overdue" | "due-soon" | "ok" | "never" {
-  if (!nextDueDate) return "never"
-  const today     = new Date(); today.setHours(0, 0, 0, 0)
-  const due       = new Date(nextDueDate + "T00:00:00")
-  const daysUntil = (due.getTime() - today.getTime()) / 86_400_000
-  if (daysUntil < 0)   return "overdue"
-  if (daysUntil <= 14) return "due-soon"
-  return "ok"
 }
 
 function fmtDate(ymd: string | null): string {
@@ -277,11 +269,11 @@ function SaveRow({
   )
 }
 
-function StatusBadge({ status }: { status: "overdue" | "due-soon" | "ok" | "never" }) {
+function StatusBadge({ status }: { status: DueStatus }) {
+  if (status === "overdue-late") return <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-xs font-medium text-white"><AlertCircle className="size-3" /> OVERDUE</span>
   if (status === "overdue")  return <span className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-700"><AlertCircle className="size-3" /> Overdue</span>
   if (status === "due-soon") return <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700"><AlertTriangle className="size-3" /> Due Soon</span>
-  if (status === "ok")       return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700"><CheckCircle2 className="size-3" /> OK</span>
-  return <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">Never done</span>
+  return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700"><CheckCircle2 className="size-3" /> OK</span>
 }
 
 function SectionCard({
@@ -830,10 +822,13 @@ function TrashSection({
 // ── Furnace Filter section ────────────────────────────────────────────────────
 
 function FurnaceFilterSection({
-  property, canEdit,
+  property, canEdit, canComplete, today, graceDays,
 }: {
-  property : PropertyItemFull
-  canEdit  : boolean
+  property   : PropertyItemFull
+  canEdit    : boolean
+  canComplete: boolean
+  today      : string
+  graceDays  : number
 }) {
   const filters = property.recurring.filter(r => r.filter_size !== null)
   const [markingId, setMarkingId]   = useState<string | null>(null)
@@ -848,7 +843,7 @@ function FurnaceFilterSection({
   function handleMark(id: string) {
     const size = filterSize === "Custom" ? customSize : filterSize
     startT(async () => {
-      const res = await markRecurringComplete(id, size || undefined)
+      const res = await markRecurringComplete(id, { filterSize: size || undefined })
       if (res?.error) { setError(res.error); return }
       setMarkingId(null); setFilterSize(""); setCustomSize("")
     })
@@ -861,10 +856,6 @@ function FurnaceFilterSection({
       if (res?.error) { setError(res.error); return }
       setAdding(false); setAddSize(""); setAddCustom("")
     })
-  }
-
-  function handleDelete(id: string) {
-    startT(async () => { await deleteRecurringItem(id, property.id) })
   }
 
   return (
@@ -886,7 +877,7 @@ function FurnaceFilterSection({
         )}
 
         {filters.map(item => {
-          const status = getStatus(item.next_due_date)
+          const status = dueStatus(item.next_due_date, today, graceDays)
           return (
             <div key={item.id} className="space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -900,17 +891,16 @@ function FurnaceFilterSection({
                     {item.last_completed_by && ` · ${item.last_completed_by}`}
                   </p>
                   <p className="text-xs text-muted-foreground">Next due: {fmtDate(item.next_due_date)}</p>
+                  {item.ownerName && <p className="text-xs text-muted-foreground italic">Shared with {item.ownerName}</p>}
                 </div>
-                {canEdit && (
-                  <div className="flex items-center gap-1 shrink-0">
+                {canComplete && (
+                  <div className="flex flex-wrap items-center justify-end gap-1">
                     <button onClick={() => { setMarkingId(item.id); setFilterSize(item.filter_size ?? ""); setError(null) }}
                       className="flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/80 transition-colors">
                       <CalendarCheck className="size-3" /> Mark Changed
                     </button>
-                    <button onClick={() => handleDelete(item.id)} disabled={pending}
-                      className="flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors">
-                      <Trash2 className="size-3.5" />
-                    </button>
+                    {item.lastHistoryId && <UndoButton id={item.id} historyId={item.lastHistoryId} />}
+                    {canEdit && <DeleteButton id={item.id} name="this filter" />}
                   </div>
                 )}
               </div>
@@ -939,50 +929,46 @@ function FurnaceFilterSection({
 
 // ── Recurring Maintenance section ─────────────────────────────────────────────
 
+const EMPTY_ITEM = { item_name: "", interval_days: "180", notes: "", last_done: "" }
+
 function RecurringMaintenanceSection({
-  property, canEdit,
+  property, canEdit, canComplete, today, graceDays,
 }: {
-  property : PropertyItemFull
-  canEdit  : boolean
+  property   : PropertyItemFull
+  canEdit    : boolean
+  canComplete: boolean
+  today      : string
+  graceDays  : number
 }) {
   const items = property.recurring.filter(r => r.filter_size === null)
   const [adding, setAdding]       = useState(false)
-  const [form, setForm]           = useState({ item_name: "", interval_days: "365", notes: "" })
+  const [form, setForm]           = useState(EMPTY_ITEM)
+  const [formKey, setFormKey]     = useState(0)      // remounts the interval field when a preset is picked
   const [markingId, setMarkingId] = useState<string | null>(null)
+  const [editing, setEditing]     = useState<{ id: string; days: string } | null>(null)
   const [pending, startT]         = useTransition()
   const [error, setError]         = useState<string | null>(null)
 
-  const INTERVAL_OPTIONS = [
-    { value: "30",  label: "Monthly (30 days)"    },
-    { value: "90",  label: "Quarterly (90 days)"  },
-    { value: "180", label: "Bi-annual (180 days)" },
-    { value: "365", label: "Annual (365 days)"    },
-  ]
-
   function handleAdd() {
-    if (!form.item_name) return
     startT(async () => {
       const res = await addRecurringItem(property.id, {
         item_name    : form.item_name,
-        interval_days: parseInt(form.interval_days, 10) || 365,
+        interval_days: Number(form.interval_days),
         notes        : form.notes || undefined,
+        last_done    : form.last_done || undefined,
       })
-      if (res?.error) { setError(res.error); return }
-      setAdding(false)
-      setForm({ item_name: "", interval_days: "365", notes: "" })
+      if (res.error) { setError(res.error); return }
+      setError(null); setAdding(false); setForm(EMPTY_ITEM)
     })
   }
 
-  function handleMark(id: string) {
+  function handleInterval() {
+    if (!editing) return
     startT(async () => {
-      const res = await markRecurringComplete(id)
-      if (res?.error) { setError(res.error); return }
-      setMarkingId(null)
+      const res = await updateRecurringInterval(editing.id, Number(editing.days))
+      if (res.error) { setError(res.error); return }
+      setError(null); setEditing(null)
     })
-  }
-
-  function handleDelete(id: string) {
-    startT(async () => { await deleteRecurringItem(id, property.id) })
   }
 
   return (
@@ -1003,51 +989,68 @@ function RecurringMaintenanceSection({
           <p className="text-sm text-muted-foreground/60 italic">No recurring maintenance items added yet.</p>
         )}
 
-        {items.map(item => {
-          const status = getStatus(item.next_due_date)
-          return (
-            <div key={item.id} className="rounded-lg border border-border bg-muted/20 p-4 space-y-2">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <p className="text-sm font-semibold text-foreground">{item.item_name}</p>
-                    <StatusBadge status={status} />
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    Every {item.interval_days} days · Last done: {fmtDate(item.last_completed_date)}
-                    {item.last_completed_by && ` · ${item.last_completed_by}`}
-                  </p>
-                  {item.next_due_date && <p className="text-xs text-muted-foreground">Next due: {fmtDate(item.next_due_date)}</p>}
-                  {item.notes && <p className="text-xs text-muted-foreground italic">{item.notes}</p>}
+        {items.map(item => (
+          <div key={item.id} className="rounded-lg border border-border bg-muted/20 p-4 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className="text-sm font-semibold text-foreground">{item.item_name}</p>
+                  <StatusBadge status={dueStatus(item.next_due_date, today, graceDays)} />
                 </div>
-                {canEdit && (
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button onClick={() => setMarkingId(item.id)}
-                      className="flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/80 transition-colors">
-                      <CalendarCheck className="size-3" /> Done
-                    </button>
-                    <button onClick={() => handleDelete(item.id)} disabled={pending}
-                      className="flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors">
-                      <Trash2 className="size-3.5" />
-                    </button>
-                  </div>
-                )}
+                <p className="text-xs text-muted-foreground">
+                  Every {item.interval_days} days
+                  {canEdit && (
+                    <button type="button" aria-label={`Change interval of ${item.item_name}`} onClick={() => setEditing({ id: item.id, days: String(item.interval_days) })}
+                      className="ml-1 inline-flex align-middle text-muted-foreground hover:text-foreground"><Pencil className="size-3" /></button>
+                  )}
+                  {" "}· Last done: {fmtDate(item.last_completed_date)}
+                  {item.last_completed_by && ` · ${item.last_completed_by}`}
+                </p>
+                <p className="text-xs text-muted-foreground">Next due: {fmtDate(item.next_due_date)}</p>
+                {item.ownerName && <p className="text-xs text-muted-foreground italic">Shared with {item.ownerName}</p>}
+                {item.notes && <p className="text-xs text-muted-foreground italic">{item.notes}</p>}
               </div>
-              {markingId === item.id && (
-                <div className="pt-2">
-                  <SaveRow pending={pending} onSave={() => handleMark(item.id)} onCancel={() => setMarkingId(null)} />
+              {canComplete && (
+                <div className="flex flex-wrap items-center justify-end gap-1">
+                  <button onClick={() => setMarkingId(markingId === item.id ? null : item.id)}
+                    className="flex items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/80 transition-colors">
+                    <CalendarCheck className="size-3" /> Done
+                  </button>
+                  {item.lastHistoryId && <UndoButton id={item.id} historyId={item.lastHistoryId} />}
+                  {canEdit && <DeleteButton id={item.id} name={item.item_name} />}
                 </div>
               )}
             </div>
-          )
-        })}
+            {editing?.id === item.id && (
+              <div className="space-y-2">
+                <IntervalInput value={editing.days} onChange={days => setEditing({ id: item.id, days })} />
+                <SaveRow pending={pending} onSave={handleInterval} onCancel={() => setEditing(null)} />
+              </div>
+            )}
+            {markingId === item.id && <DoneForm id={item.id} today={today} onClose={() => setMarkingId(null)} />}
+          </div>
+        ))}
 
         {adding && (
           <div className="rounded-lg border border-border bg-muted/30 p-4 space-y-3">
+            <div className="flex flex-wrap gap-2">
+              {RECURRING_PRESETS.map(p => (
+                <button key={p.name} type="button"
+                  onClick={() => { setForm(v => ({ ...v, item_name: p.name, interval_days: String(p.intervalDays) })); setFormKey(k => k + 1) }}
+                  className={cn("rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                    form.item_name === p.name ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground hover:bg-muted hover:text-foreground")}>
+                  {p.name}
+                </button>
+              ))}
+            </div>
             <Field label="Item Name" value={form.item_name} onChange={v => setForm(p => ({ ...p, item_name: v }))} placeholder="e.g. Smoke Detector Test" />
-            <SelectField label="Interval" value={form.interval_days} onChange={v => setForm(p => ({ ...p, interval_days: v }))} options={INTERVAL_OPTIONS} />
+            <div>
+              <p className="mb-1 text-xs font-medium uppercase tracking-wider text-muted-foreground">Interval</p>
+              <IntervalInput key={formKey} value={form.interval_days} onChange={v => setForm(p => ({ ...p, interval_days: v }))} />
+            </div>
+            <Field label="Last done (optional, sets the first due date)" type="date" value={form.last_done} onChange={v => setForm(p => ({ ...p, last_done: v }))} />
             <TextArea label="Notes" value={form.notes} onChange={v => setForm(p => ({ ...p, notes: v }))} placeholder="Additional details…" rows={2} />
-            <SaveRow pending={pending} onSave={handleAdd} onCancel={() => { setAdding(false); setForm({ item_name: "", interval_days: "365", notes: "" }) }} />
+            <SaveRow pending={pending} onSave={handleAdd} onCancel={() => { setAdding(false); setForm(EMPTY_ITEM); setError(null) }} />
           </div>
         )}
       </div>
@@ -1165,11 +1168,14 @@ function ChangeLogSection({ entries }: { entries: ChangelogEntry[] }) {
 // ── Detail panel ──────────────────────────────────────────────────────────────
 
 function DetailPanel({
-  property, role, canEdit,
+  property, role, canEdit, canComplete, today, graceDays,
 }: {
-  property : PropertyItemFull
-  role     : string
-  canEdit  : boolean
+  property   : PropertyItemFull
+  role       : string
+  canEdit    : boolean
+  canComplete: boolean
+  today      : string
+  graceDays  : number
 }) {
   return (
     <div className="space-y-4">
@@ -1187,8 +1193,8 @@ function DetailPanel({
       <VendorContactsSection   property={property} canEdit={canEdit} />
       <TrashSection            property={property} canEdit={canEdit} />
       <ClimateSection propertyId={property.id} data={property.climate} canEdit={canEdit} />
-      <FurnaceFilterSection    property={property} canEdit={canEdit} />
-      <RecurringMaintenanceSection property={property} canEdit={canEdit} />
+      <FurnaceFilterSection        property={property} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
+      <RecurringMaintenanceSection property={property} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
 
       {role !== "maintenance" && (
         <CleanerNotesSection   property={property} canEdit={canEdit} />
@@ -1205,10 +1211,16 @@ export function PropertyInfoClient({
   properties,
   role,
   canEdit,
+  canComplete,
+  today,
+  graceDays,
 }: {
   properties : PropertyItemFull[]
   role       : string
   canEdit    : boolean
+  canComplete: boolean
+  today      : string
+  graceDays  : number
 }) {
   const [selectedId, setSelectedId] = useState(properties[0]?.id ?? "")
   const selected = properties.find(p => p.id === selectedId) ?? properties[0] ?? null
@@ -1252,7 +1264,7 @@ export function PropertyInfoClient({
       {/* Detail panel — key forces full remount on property switch to reset all local state */}
       <div className="flex-1 min-w-0">
         {selected
-          ? <DetailPanel key={selected.id} property={selected} role={role} canEdit={canEdit} />
+          ? <DetailPanel key={selected.id} property={selected} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
           : <p className="text-sm text-muted-foreground">Select a property</p>}
       </div>
     </div>

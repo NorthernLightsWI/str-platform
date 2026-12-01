@@ -8,6 +8,9 @@ import {
   type ChangelogEntry,
 } from "@/components/operations/property-info/property-info-client"
 
+import { todayLocal } from "@/lib/local-date"
+import { canCompleteRecurring, dueItems, GRACE_SETTING, graceDaysFrom, hiddenNote, itemsByListing, type RecurringProperty } from "@/lib/recurring"
+import { countRecurringOnHidden } from "@/lib/hidden-properties"
 import { effectiveClimate, LIMIT_FIELDS, LIMIT_KEYS, toNumOrNull, type SettingsMap } from "@/lib/thermostat/limits"
 
 export default async function PropertyInfoPage() {
@@ -25,6 +28,10 @@ export default async function PropertyInfoPage() {
     { data: changelogData },
     { data: climateData },
     { data: settingsData },
+    { data: groupData },
+    { data: historyData },
+    { data: graceData },
+    recurringOnHidden,
   ] = await Promise.all([
     supabase
       .from("profiles")
@@ -64,14 +71,41 @@ export default async function PropertyInfoPage() {
       .select(["id", "latitude", "longitude", ...LIMIT_KEYS].join(", ")),
 
     admin.from("app_settings").select("key, value").in("key", Object.values(LIMIT_FIELDS).map(f => f.setting)),
+
+    // Inactive ones too: a group's tasks show on whichever of its listings is active.
+    (admin as any)
+      .from("visible_properties")
+      .select("id, external_name, internal_name, parent_property_id, is_active"),
+
+    (admin as any)
+      .from("visible_recurring_maintenance_history")
+      .select("id, recurring_id")
+      .order("created_at", { ascending: false })
+      .limit(2000),
+
+    admin.from("app_settings").select("value").eq("key", GRACE_SETTING).maybeSingle(),
+
+    countRecurringOnHidden(),
   ])
 
   const role    = profile?.role ?? "admin"
   const canEdit = role === "admin" || role === "cleaner"
+  // The actions check the saved role again; a missing profile gets no buttons for these.
+  const canComplete = canCompleteRecurring(profile?.role)
 
   const infoMap    = new Map((infoData ?? []).map((i: any) => [i.property_id, i]))
   const vendors    = ((vendorData  as any[] | null)   ?? []) as VendorContact[]
-  const recurring  = ((recurringData as any[] | null) ?? []) as RecurringItem[]
+  const today      = todayLocal()
+  const graceDays  = graceDaysFrom(graceData?.value)
+  const listings   = ((groupData as any[] | null) ?? []).map((p: any): RecurringProperty => ({
+    id: p.id, name: p.internal_name || p.external_name, parent_property_id: p.parent_property_id, is_active: p.is_active,
+  }))
+  const listingName = new Map(listings.map(p => [p.id, p.name]))
+  const latest      = new Map<string, string>()
+  for (const h of (historyData as any[] | null) ?? []) if (h.recurring_id && !latest.has(h.recurring_id)) latest.set(h.recurring_id, h.id)
+  const recurring   = ((recurringData as any[] | null) ?? []) as RecurringItem[]
+  const byListing   = itemsByListing(recurring, listings)
+  const note        = hiddenNote(dueItems(recurring, listings, today, graceDays).notShown, recurringOnHidden)
   const changelog  = ((changelogData as any[] | null) ?? []) as ChangelogEntry[]
 
   const climateById = new Map<string, any>((climateData ?? []).map((c: any) => [c.id, c]))
@@ -85,7 +119,11 @@ export default async function PropertyInfoPage() {
     state       : p.state ?? null,
     info        : (infoMap.get(p.id) ?? null) as PropertyItemFull["info"],
     vendors     : vendors.filter(v => v.property_id === p.id),
-    recurring   : recurring.filter(r => r.property_id === p.id),
+    recurring   : (byListing.get(p.id) ?? []).map(r => ({
+      ...r,
+      lastHistoryId: latest.get(r.id) ?? null,
+      ownerName    : r.property_id === p.id ? null : listingName.get(r.property_id) ?? null,
+    })),
     climate     : {
       latitude : toNumOrNull(climateById.get(p.id)?.latitude),
       longitude: toNumOrNull(climateById.get(p.id)?.longitude),
@@ -98,6 +136,7 @@ export default async function PropertyInfoPage() {
     <div className="p-4 md:p-6 space-y-5 max-w-[1400px]">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">Property Info</h1>
+        {note && <p className="mt-0.5 text-xs text-muted-foreground">{note}</p>}
         <p className="mt-0.5 text-sm text-muted-foreground">
           Access codes, Wi-Fi, vendor contacts, and maintenance schedules.
         </p>
@@ -109,7 +148,7 @@ export default async function PropertyInfoPage() {
           <p className="mt-1 text-xs text-muted-foreground">Add active properties to manage their info.</p>
         </div>
       ) : (
-        <PropertyInfoClient properties={properties} role={role} canEdit={canEdit} />
+        <PropertyInfoClient properties={properties} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
       )}
     </div>
   )

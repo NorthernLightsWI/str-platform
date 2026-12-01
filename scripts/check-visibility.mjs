@@ -32,6 +32,7 @@ const PROPERTY_SCOPED_TABLES = [
   "vendor_contacts",
   "property_info_changelog",
   "recurring_maintenance",
+  "recurring_maintenance_history",
   "tasks",
   "property_amenities",
   "listing_changes",
