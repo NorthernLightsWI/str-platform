@@ -38,7 +38,7 @@ type ReconcileAction = {
   seam_schedule_id?: string
   schedule_id     ?: string   // our thermostat_schedules row
 }
-type Applied = { fingerprint: string; fallback: VacantKey }
+type Applied = { fingerprint: string; fallback: VacantKey; deferred: string[] }   // deferred = presets in use, still to be updated
 type PlannedAction = ReconcileAction & {
   key    : string                // identifies this exact change for back-off
   grows ?: boolean
@@ -242,7 +242,7 @@ export async function reconcileAll(
         .order("occurred_at", { ascending: true }))
     : []
   const appliedBy = new Map<string, Applied>()
-  for (const a of appliedRows) appliedBy.set(a.thermostat_id, { fingerprint: a.response?.fingerprint, fallback: a.response?.fallback })
+  for (const a of appliedRows) appliedBy.set(a.thermostat_id, { fingerprint: a.response?.fingerprint, fallback: a.response?.fallback, deferred: a.response?.deferred ?? [] })
 
   // Build Seam provider if we have an API key
   let provider: ThermostatProvider | null = deps.provider ?? null
@@ -589,6 +589,10 @@ export async function reconcileAll(
         })
       }
 
+      // Somebody is in the unit, or a schedule of ours is running: presets in use are not touched.
+      const scheduleRunning = () => existing.some(r => r.seam_schedule_id && ms(r.starts_at) <= nowMs && nowMs < ms(r.ends_at))
+      const inHouse         = () => plan.wanted.some(w => (w.stays ?? []).some(x => x.checkIn <= nowMs && nowMs < x.checkOut))
+
       // A schedule activates the "occupied" preset and falls back to a vacant one, so the presets
       // must be on the device, and fit it, before any schedule is created. Runs at most once.
       let prepared: boolean | null = null
@@ -598,10 +602,23 @@ export async function reconcileAll(
         if (!live || backedOff(presetsKey)) return prepared
         try {
           const fallback = wantFallback ?? applied?.fallback ?? "vacant"
-          await logClamps(await live.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams, fallback }))
+          const r = await live.ensurePresets({
+            device_id: thermostat.seam_device_id, ...presetParams, fallback,
+            occupied: inHouse(), runningPreset: scheduleRunning() ? "occupied" : null,
+          })
+          await logClamps(r.clamps)
           prepared = true
           await succeed(presetsKey)
-          if (applied?.fingerprint !== fingerprint || applied?.fallback !== fallback) await recordApplied({ fingerprint, fallback })
+          const same = applied?.fingerprint === fingerprint && applied?.deferred.join() === r.deferred.join()
+          // Once per change, not on every run.
+          if (r.deferred.length > 0 && !same) {
+            await (admin as any).from("thermostat_events").insert({
+              property_id: prop.id, thermostat_id: thermostat.id, occurred_at: now.toISOString(),
+              action: "presets_deferred", request: presetParams, source: "cron",
+              response: { presets: r.deferred, reason: "in use: the unit is occupied or a schedule is running" },
+            })
+          }
+          if (!same || applied?.fallback !== fallback) await recordApplied({ fingerprint, fallback, deferred: r.deferred })
         } catch (err) {
           const msg     = err instanceof Error ? err.message : String(err)
           const refused = err instanceof DeviceRefusedError
@@ -679,7 +696,8 @@ export async function reconcileAll(
       // Before the schedule changes below, so one that ends now falls back to the right preset.
       if (live && applied) {
         const before = (applied as Applied).fallback
-        if ((applied as Applied).fingerprint !== fingerprint) await preparePresets()
+        const held = (applied as Applied).deferred.length > 0 && !inHouse() && !scheduleRunning()
+        if ((applied as Applied).fingerprint !== fingerprint || held) await preparePresets()
         const key = `fallback_preset|${wantFallback}|${fingerprint}`
         if (wantFallback && before !== wantFallback && !backedOff(key)) {
           try {
@@ -695,7 +713,7 @@ export async function reconcileAll(
               }
             }
             await succeed(key)
-            if ((applied as Applied).fallback !== wantFallback) await recordApplied({ fingerprint: (applied as Applied).fingerprint, fallback: wantFallback })
+            if ((applied as Applied).fallback !== wantFallback) await recordApplied({ ...(applied as Applied), fallback: wantFallback })
           } catch (err) {
             await fail(key, "set_fallback", err instanceof Error ? err.message : String(err))
           }

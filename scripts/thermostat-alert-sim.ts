@@ -442,7 +442,7 @@ async function clamping() {
     },
   }
   const seam   = new SeamThermostatProvider("fake", fake)
-  const clamps = await seam.ensurePresets({ device_id: "d", occupied_heat: 78, occupied_cool: 66, vacant_heat: 50, vacant_cool: 82, freeze_floor: 55, limits: LIMITS, min_gap_f: 3 })
+  const { clamps } = await seam.ensurePresets({ device_id: "d", occupied_heat: 78, occupied_cool: 66, vacant_heat: 50, vacant_cool: 82, freeze_floor: 55, limits: LIMITS, min_gap_f: 3 })
   const body = (k: string) => { const b = sent.find(x => x.climate_preset_key === k); return `${b.heating_set_point_fahrenheit}/${b.cooling_set_point_fahrenheit}` }
   check("clamp", "seam.ts occupied 78/66, device gap 5", "72/77", body("occupied"))
   check("clamp", "seam.ts vacant 50/82", "55/82", body("vacant"))
@@ -818,6 +818,15 @@ async function stayChanges() {
     const d2 = diffSchedules([r("x", "X", "2026-01-18T10:00:00Z", "2026-01-22T09:58:00Z"), r("gone", null, "2026-01-22T10:00:00Z", "2026-01-26T17:00:00Z")], plan, { now: Date.parse(T0), live: true })
     check("case A", "a schedule in the next stay's warm-up serves that stay", "0 creates, 0 deletes, gone", `${d2.creates.length} creates, ${d2.deletes.length} deletes, ${d2.updates.map(u => u.row.id).join()}`)
     check("case A", "a shared schedule is never created over", "0 deletes", `${d.deletes.length} deletes`)
+  }
+
+  {
+    const w = stayWorld(); addBooking(w, "2026-01-12", "2026-01-18", "R"); addBooking(w, "2026-01-20", "2026-01-21", "A"); const b = addBooking(w, "2026-01-21", "2026-01-23", "B")
+    await reconcileAt(w, T0)
+    b.arrival = "2026-01-12"; b.departure = "2026-01-14"          // moved onto days that are over, next to a stay in house
+    w.db.rows("bookings")[1].departure = "2026-01-25"
+    await reconcileAt(w, atMin(T0, 5)); const x = await reconcileAt(w, atMin(T0, 120))
+    check("case A", "leftover schedule of a stay that is over does not block another", "0 errors, true", `${x.r.errors.length} errors, ${onDevice(w).includes("2026-01-20T19:00>2026-01-25T17:00")}`)
   }
 
   // B. Our row first, then the schedule. Our database failing never costs a schedule.
@@ -1574,6 +1583,162 @@ async function setbackPolicy() {
   }
 }
 
+// ── Presets in use are not changed ───────────────────────────────────────────
+async function activePresets() {
+  const D  = "dev-t1"
+  const at = (base: string, min: number) => new Date(Date.parse(base) + min * MIN).toISOString()
+  const pairOf  = (w: World, key: string) => { const p = w.provider.presetOf(D, key); return p ? `${p.heat}/${p.cool}` : "none" }
+  const events  = (w: World, action: string) => w.db.rows("thermostat_events").filter(e => e.action === action)
+  const defer   = (w: World) => events(w, "presets_deferred").map(e => e.response.presets.join("+")).join(" ") || "none"
+  const changes = (w: World) => { const c = w.provider.presetWrites.splice(0).join(", "); return c || "none" }
+  const MID = "2026-01-17T18:00:00Z"
+  /** One stay, 16 to 20 January, already in house at MID, its presets written. Defaults for the policy. */
+  const inHouseWorld = async (second = false) => {
+    const w = stayWorld()
+    for (const k of ["setback_min_gap_hours", "setback_shallow_gap_hours", "vacant_cool_cap_f"]) w.db.tables.app_settings = w.db.rows("app_settings").filter(r => r.key !== k)
+    addBooking(w, "2026-01-16", "2026-01-20", "A")
+    if (second) addBooking(w, "2026-01-21", "2026-01-23", "B")
+    await reconcileAt(w, T0); w.provider.clock = Date.parse(MID)
+    w.provider.setDevice(D, { active_climate_preset_key: "occupied" })
+    await reconcileAt(w, MID); changes(w)
+    return w
+  }
+  const own = (w: World, patch: Record<string, unknown>) => Object.assign(w.db.rows("thermostat_settings")[0], patch)
+
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70 })
+    const x = await reconcileAt(w, at(MID, 5))
+    check("in use", "occupied, occupied preset active, owner changes it: left alone", "none, 68/74, occupied, 0 errors", `${changes(w)}, ${pairOf(w, "occupied")}, ${defer(w)}, ${x.r.errors.length} errors`)
+    const ops: string[] = []
+    for (let m = 20; m < 24 * 60; m += 15) ops.push((await reconcileAt(w, at(MID, m))).ops)
+    check("in use", "…95 more runs: no writes at all, logged once, device not asked", "0, none, 1", `${ops.filter(o => o !== "none").length}, ${changes(w)}, ${events(w, "presets_deferred").length}`)
+    await reconcileAt(w, "2026-01-20T17:05:00Z")   // check-out was at 17:00
+    check("in use", "…applied once the stay is over", "update occupied, 70/74", `${changes(w)}, ${pairOf(w, "occupied")}`)
+    const after: string[] = []
+    for (let m = 20; m < 300; m += 15) after.push((await reconcileAt(w, at("2026-01-20T17:05:00Z", m))).ops)
+    check("in use", "…and then nothing more", "0, none, 1", `${after.filter(o => o !== "none").length}, ${changes(w)}, ${events(w, "presets_deferred").length}`)
+  }
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70, vacant_heat: 57 })
+    await reconcileAt(w, at(MID, 5))
+    check("in use", "occupied: the vacant preset is not in use and is updated", "update vacant, 68/74 57/80, occupied", `${changes(w)}, ${pairOf(w, "occupied")} ${pairOf(w, "vacant")}, ${defer(w)}`)
+  }
+  for (const [key, value, changed] of [["setback_shallow_heat_f", 63, "update vacant_shallow"], ["vacant_cool_cap_f", 79, "update vacant"], ["setback_min_gap_hours", 30, "none"], ["warmup_cold_minutes", 250, "none"], ["thermostat_limit_heat_max_f", 71, "none"]] as [string, number, string][]) {
+    const w = await inHouseWorld(); setting(w, key, value)
+    await reconcileAt(w, at(MID, 5))
+    check("in use", `schedule running, ${key} changes: occupied preset untouched`, `${changed}, 68/74, none`, `${changes(w)}, ${pairOf(w, "occupied")}, ${defer(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); setting(w, "thermostat_limit_heat_max_f", 66)   // would pull 68 down to 66
+    await reconcileAt(w, at(MID, 5))
+    check("in use", "schedule running, limit lowered under the active setpoint: still deferred", "none, 68/74, occupied", `${changes(w)}, ${pairOf(w, "occupied")}, ${defer(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); w.provider.setDevice(D, { active_climate_preset_key: null })   // guest turned the dial
+    own(w, { occupied_heat: 70 }); await reconcileAt(w, at(MID, 5))
+    check("in use", "guest override: the running schedule still protects its preset", "none, 68/74, occupied", `${changes(w)}, ${pairOf(w, "occupied")}, ${defer(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); w.provider.schedules.clear(); w.db.tables.thermostat_schedules = []
+    w.provider.createSchedule = async () => { throw new Error("no") }
+    w.provider.setDevice(D, { active_climate_preset_key: "vacant" }); own(w, { vacant_heat: 57 })
+    await reconcileAt(w, at(MID, 5))
+    check("in use", "guest in house without a schedule, on vacant: vacant is protected too", "none, 58/80, vacant", `${changes(w)}, ${pairOf(w, "vacant")}, ${defer(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); await reconcileAt(w, "2026-01-20T17:05:00Z")
+    w.provider.setDevice(D, { active_climate_preset_key: "vacant" }); changes(w); own(w, { vacant_heat: 57 })
+    await reconcileAt(w, "2026-01-20T17:20:00Z")
+    check("in use", "vacant unit on the vacant preset: updated at once", "update vacant, 57/80, none", `${changes(w)}, ${pairOf(w, "vacant")}, ${defer(w)}`)
+    const ops: string[] = []
+    for (let m = 15; m < 300; m += 15) ops.push((await reconcileAt(w, at("2026-01-20T17:20:00Z", m))).ops)
+    check("in use", "…once", "0, none", `${ops.filter(o => o !== "none").length}, ${changes(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70 }); await reconcileAt(w, at(MID, 5))
+    own(w, { occupied_heat: 68 }); await reconcileAt(w, at(MID, 20))
+    check("in use", "change taken back while waiting: nothing is ever written", "none", changes(w))
+    await reconcileAt(w, "2026-01-20T17:05:00Z")
+    check("in use", "…also not after the stay", "none, 68/74", `${changes(w)}, ${pairOf(w, "occupied")}`)
+  }
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70 }); await reconcileAt(w, at(MID, 5))
+    own(w, { occupied_heat: 71 }); await reconcileAt(w, at(MID, 20)); await reconcileAt(w, at(MID, 35))
+    check("in use", "a second change while waiting is logged once more", 2, events(w, "presets_deferred").length)
+    await reconcileAt(w, "2026-01-20T17:05:00Z")
+    check("in use", "…and the last value is the one applied", "update occupied, 71/74", `${changes(w)}, ${pairOf(w, "occupied")}`)
+  }
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70 }); await reconcileAt(w, at(MID, 5))
+    addBooking(w, "2026-01-24", "2026-01-26", "C")
+    const x = await reconcileAt(w, at(MID, 20))
+    check("in use", "new booking while waiting: schedule created, preset still untouched", "create, none, 68/74, 1 log", `${x.acts}, ${changes(w)}, ${pairOf(w, "occupied")}, ${events(w, "presets_deferred").length} log`)
+  }
+  {
+    const w = await inHouseWorld(true); own(w, { occupied_heat: 70 }); await reconcileAt(w, at(MID, 5))
+    await reconcileAt(w, "2026-01-20T17:05:00Z")
+    check("in use", "two stays with a gap: applied in the gap, before the next stay starts", "update occupied, 70/74", `${changes(w)}, ${pairOf(w, "occupied")}`)
+  }
+  {
+    const w = await inHouseWorld(); changes(w); const ops: string[] = []
+    for (let m = 5; m < 600; m += 15) ops.push((await reconcileAt(w, at(MID, m))).ops)
+    check("in use", "no settings change: never a write", "0, none, none", `${ops.filter(o => o !== "none").length}, ${changes(w)}, ${defer(w)}`)
+  }
+  {
+    const w = await inHouseWorld(); addBooking(w, "2026-01-24", "2026-01-26", "C"); await reconcileAt(w, at(MID, 5))
+    check("in use", "a new schedule during a stay does not rewrite unchanged presets", "none", changes(w))
+  }
+  {
+    const w = await inHouseWorld(); own(w, { occupied_heat: 70, dry_run: true }); await reconcileAt(w, at(MID, 5))
+    check("in use", "dry run: nothing written or logged as deferred", "none, none", `${changes(w)}, ${defer(w)}`)
+  }
+
+  {
+    const w = stayWorld()
+    for (const k of ["setback_min_gap_hours", "setback_shallow_gap_hours", "vacant_cool_cap_f"]) w.db.tables.app_settings = w.db.rows("app_settings").filter(r => r.key !== k)
+    addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-18", "2026-01-20", "B")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T18:00:00Z"); changes(w); own(w, { occupied_heat: 70 }); await reconcileAt(w, "2026-01-17T18:05:00Z")
+    const ops: string[] = []
+    for (let m = 5; m < 110; m += 15) ops.push((await reconcileAt(w, at("2026-01-18T17:00:00Z", m))).ops)   // between the guests, schedule still running
+    check("in use", "kept gap between two stays: schedule running, so nothing is tried", "0, none, 68/74", `${ops.filter(o => o !== "none").length}, ${changes(w)}, ${pairOf(w, "occupied")}`)
+    await reconcileAt(w, "2026-01-20T17:05:00Z")
+    check("in use", "…applied after the last of them", "update occupied, 70/74", `${changes(w)}, ${pairOf(w, "occupied")}`)
+  }
+
+  // seam.ts itself, with a fake client.
+  const run = async (o: { active?: string | null; running?: string | null; occupied?: boolean; ours?: string | null; fallback?: string; stored?: object[] }) => {
+    const sent: string[] = []
+    const props: any = {
+      available_hvac_mode_settings: ["off", "heat", "cool"], current_climate_setting: { hvac_mode_setting: "heat", climate_preset_key: o.active ?? null },
+      min_heating_set_point_fahrenheit: 50, max_heating_set_point_fahrenheit: 72, min_cooling_set_point_fahrenheit: 68, max_cooling_set_point_fahrenheit: 90,
+      active_thermostat_schedule: o.running ? { climate_preset_key: o.running } : null, fallback_climate_preset_key: o.fallback ?? "vacant",
+      available_climate_presets: o.stored ?? [
+        { climate_preset_key: "occupied", hvac_mode_setting: "heat", heating_set_point_fahrenheit: 68 },
+        { climate_preset_key: "vacant", hvac_mode_setting: "heat", heating_set_point_fahrenheit: 58 },
+      ],
+    }
+    const put = (op: string) => async (b: any) => { sent.push(`${op} ${b.climate_preset_key}`) }
+    const seam = new SeamThermostatProvider("fake", { devices: { get: async () => ({ can_hvac_heat: true, can_hvac_cool: true, properties: props }) },
+      thermostats: { createClimatePreset: put("create"), updateClimatePreset: put("update"), setFallbackClimatePreset: put("fallback") } } as any)
+    const r = await seam.ensurePresets({ device_id: "d", occupied_heat: 70, occupied_cool: 74, vacant_heat: 57, vacant_cool: 82, freeze_floor: 55, limits: LIMITS, min_gap_f: 3, occupied: o.occupied, runningPreset: o.ours })
+    return `${sent.join(", ") || "nothing"} | deferred ${r.deferred.join("+") || "none"}`
+  }
+  check("in use", "seam.ts: empty unit, vacant active", "update occupied, update vacant | deferred none", await run({ active: "vacant" }))
+  check("in use", "seam.ts: occupied unit, occupied active", "update vacant | deferred occupied", await run({ active: "occupied", occupied: true }))
+  check("in use", "seam.ts: occupied unit, vacant active", "update occupied | deferred vacant", await run({ active: "vacant", occupied: true }))
+  check("in use", "seam.ts: a schedule of ours is running", "update vacant | deferred occupied", await run({ active: null, ours: "occupied" }))
+  check("in use", "seam.ts: the device says a schedule is running", "update occupied | deferred vacant", await run({ active: null, running: "vacant" }))
+  check("in use", "seam.ts: nothing differs, nothing sent", "nothing | deferred none", await run({ stored: [
+    { climate_preset_key: "occupied", hvac_mode_setting: "heat", heating_set_point_fahrenheit: 70, cooling_set_point_fahrenheit: 99 },
+    { climate_preset_key: "vacant", hvac_mode_setting: "heat", heating_set_point_fahrenheit: 57.04 },
+  ] }))
+  check("in use", "seam.ts: other mode or a half degree differs", "update occupied, update vacant | deferred none", await run({ stored: [
+    { climate_preset_key: "occupied", hvac_mode_setting: "heat_cool", heating_set_point_fahrenheit: 70, cooling_set_point_fahrenheit: 74 },
+    { climate_preset_key: "vacant", hvac_mode_setting: "heat", heating_set_point_fahrenheit: 57.5 },
+  ] }))
+  check("in use", "seam.ts: missing presets are created, fallback set only if it differs", "create occupied, create vacant, fallback vacant | deferred none", await run({ stored: [], occupied: true, active: "occupied", fallback: "other" }))
+}
+
 async function masterSwitch() {
   const run = async (stored: unknown, viaSave: boolean) => {
     const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1")
@@ -1766,6 +1931,7 @@ async function main() {
   await matching()
   await capabilities()
   await setbackPolicy()
+  await activePresets()
   await masterSwitch()
   freezeFloor()
   await ingestion()

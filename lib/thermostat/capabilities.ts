@@ -192,3 +192,24 @@ export function assertPresetFitsDevice(
     requireFit(`preset "${key}" cool`, cool, caps.coolRange, "cool", "cool_range")
   }
 }
+
+/** Same mode and setpoints, looking only at the sides the mode uses. */
+export function samePreset(
+  a: { mode: string | null; heat: number | null; cool: number | null } | null,
+  b: { mode: string | null; heat: number | null; cool: number | null },
+): boolean {
+  if (!a || a.mode !== b.mode) return false
+  const near = (x: number | null, y: number | null) => x !== null && y !== null && Math.abs(x - y) < 0.1
+  return (b.mode === "cool" || near(a.heat, b.heat)) && (b.mode === "heat" || near(a.cool, b.cool))
+}
+
+/**
+ * A preset somebody is living with is not changed under them: one a running schedule uses, or the
+ * active one while the unit is occupied.
+ */
+export function presetProtected(
+  key: string,
+  o  : { occupied: boolean; activePreset: string | null; runningPresets: (string | null | undefined)[] },
+): boolean {
+  return o.runningPresets.includes(key) || (o.occupied && o.activePreset === key)
+}

@@ -1,7 +1,7 @@
 // Vendor-neutral thermostat adapter interface.
 // All reconcile and polling logic talks only to this — swap the implementation by changing the factory.
 
-import { targetPairs, type PresetClamp, type PresetInput } from "./capabilities"
+import { targetPairs, type PresetClamp, type PresetInput, type PresetKey } from "./capabilities"
 import { FREEZE_FLOOR_F, toNum, type Limits } from "./limits"
 import type { VacantKey } from "./setback"
 
@@ -39,7 +39,17 @@ export interface CreateScheduleParams {
   limits            : Limits   // the preset's setpoints are checked against these before writing
 }
 
-export type EnsurePresetsParams = PresetInput & { device_id: string; fallback?: VacantKey }   // fallback: default "vacant"
+export type EnsurePresetsParams = PresetInput & {
+  device_id     : string
+  fallback     ?: VacantKey       // default "vacant"
+  occupied     ?: boolean         // somebody is, or is about to be, in the unit
+  runningPreset?: string | null   // preset of a schedule of ours that is running
+}
+
+export type EnsurePresetsResult = {
+  clamps  : PresetClamp[]
+  deferred: PresetKey[]           // in use, so left as they are for now
+}
 
 export type { PresetClamp }
 
@@ -74,10 +84,11 @@ export interface ThermostatProvider {
   /** Read-only. One failing device does not fail the others. */
   poll(deviceIds: string[]): Promise<PollResult[]>
   /**
-   * Writes the occupied/vacant presets the device can hold, always clamped to limits. Returns what
-   * was clamped. Throws DeviceRefusedError, writing nothing, when they cannot fit the device.
+   * Writes the presets the device can hold, always clamped to limits: only those that differ, and
+   * never one that is in use (see presetProtected). Throws DeviceRefusedError, writing nothing, when
+   * they cannot fit the device.
    */
-  ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
+  ensurePresets(params: EnsurePresetsParams): Promise<EnsurePresetsResult>
   setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
   /** What the device falls back to when a schedule ends. The preset must exist. */
   setFallback(deviceId: string, presetKey: VacantKey, limits: Limits): Promise<void>

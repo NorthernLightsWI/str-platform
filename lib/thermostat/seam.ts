@@ -1,5 +1,5 @@
 import { Seam } from "seam"
-import { assertPresetFitsDevice, buildDevicePresets, parseSeamCapabilities } from "./capabilities"
+import { assertPresetFitsDevice, buildDevicePresets, parseSeamCapabilities, presetProtected, samePreset, type PresetKey } from "./capabilities"
 import { assertPresetWithinLimits, toNumOrNull, type Limits } from "./limits"
 import type { VacantKey } from "./setback"
 import {
@@ -10,8 +10,8 @@ import {
   type DeviceState,
   type CreateScheduleParams,
   type EnsurePresetsParams,
+  type EnsurePresetsResult,
   type PollResult,
-  type PresetClamp,
   type DeviceSchedule,
   type ScheduleChange,
 } from "./provider"
@@ -145,17 +145,22 @@ export class SeamThermostatProvider implements ThermostatProvider {
 
   // Ensure both climate presets exist on the device, creating/updating as needed.
   // Built from the device's own capabilities; refused before any write if they cannot fit.
-  async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
+  async ensurePresets(params: EnsurePresetsParams): Promise<EnsurePresetsResult> {
     const { device_id } = params
-    const device    = await this.client.devices.get({ device_id })
+    const device = await this.client.devices.get({ device_id })
+    const props  = device.properties as any
     const { presets, clamps } = buildDevicePresets(parseSeamCapabilities(device), params)
 
     for (const c of clamps) {
       console.warn(`[thermostat] clamped ${c.preset} ${c.field} ${c.from}°F → ${c.to}°F (${c.reason}) device=${device_id}`)
     }
 
-    const existing: string[] = ((device.properties as any)?.available_climate_presets ?? [])
-      .map((p: any) => p.climate_preset_key as string)
+    const inUse = {
+      occupied      : params.occupied ?? false,
+      activePreset  : props?.current_climate_setting?.climate_preset_key ?? null,
+      runningPresets: [params.runningPreset, props?.active_thermostat_schedule?.climate_preset_key],
+    }
+    const deferred: PresetKey[] = []
 
     for (const preset of presets) {
       const body = {
@@ -166,20 +171,28 @@ export class SeamThermostatProvider implements ThermostatProvider {
         ...(preset.heat !== null && { heating_set_point_fahrenheit: preset.heat }),
         ...(preset.cool !== null && { cooling_set_point_fahrenheit: preset.cool }),
       }
-      if (existing.includes(preset.key)) {
-        await this.client.thermostats.updateClimatePreset(body)
-      } else {
+      const stored = (props?.available_climate_presets ?? []).find((p: any) => p.climate_preset_key === preset.key)
+      if (!stored) {
         await this.client.thermostats.createClimatePreset(body)
+        continue
       }
+      const now = {
+        mode: (stored.hvac_mode_setting ?? null) as string | null,
+        heat: toNumOrNull(stored.heating_set_point_fahrenheit),
+        cool: toNumOrNull(stored.cooling_set_point_fahrenheit),
+      }
+      if (samePreset(now, preset)) continue
+      if (presetProtected(preset.key, inUse)) { deferred.push(preset.key); continue }
+      await this.client.thermostats.updateClimatePreset(body)
     }
 
     // The fallback keeps the device in energy-save mode between schedules.
-    await this.client.thermostats.setFallbackClimatePreset({
-      device_id         : device_id,
-      climate_preset_key: params.fallback ?? "vacant",
-    })
+    const fallback = params.fallback ?? "vacant"
+    if (props?.fallback_climate_preset_key !== fallback) {
+      await this.client.thermostats.setFallbackClimatePreset({ device_id: device_id, climate_preset_key: fallback })
+    }
 
-    return clamps
+    return { clamps, deferred }
   }
 }
 

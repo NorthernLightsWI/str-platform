@@ -158,7 +158,7 @@ export function diffSchedules<R extends ExistingRow>(
   wanted.forEach((w, i) => {
     for (const s of w.stays ?? []) {
       const from = Math.max(s.checkIn, now)
-      if (s.checkOut <= from) continue
+      if (s.checkOut <= from) { covered.add(s.id); continue }   // over: it needs nothing any more
       const over    = reals.filter(r => overlap(r, from, s.checkOut) > 0)
       const missing = s.checkOut - from - over.reduce((t, r) => t + overlap(r, from, s.checkOut), 0)
       if (missing > (SCHEDULE_GAP_MS + 30_000) * (over.length + 1)) continue

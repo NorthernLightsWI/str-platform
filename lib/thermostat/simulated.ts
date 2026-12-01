@@ -1,6 +1,6 @@
 // In-memory provider for simulation. Never touches the network or a real device.
 
-import { assertPresetFitsDevice, buildDevicePresets, type DeviceCapabilities, type PresetMode } from "./capabilities"
+import { assertPresetFitsDevice, buildDevicePresets, presetProtected, samePreset, type DeviceCapabilities, type PresetKey, type PresetMode } from "./capabilities"
 import { assertPresetWithinLimits, type Limits } from "./limits"
 import type { VacantKey } from "./setback"
 import {
@@ -10,7 +10,7 @@ import {
   type DeviceState,
   type EnsurePresetsParams,
   type PollResult,
-  type PresetClamp,
+  type EnsurePresetsResult,
   type DeviceSchedule,
   type ScheduleChange,
   type SeamDevice,
@@ -33,6 +33,8 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
   private nextId  = 1
   /** Everything that would have been written to a device. */
   readonly writes: SimWrite[] = []
+  /** Presets really created or changed, e.g. "create vacant", "update occupied". */
+  readonly presetWrites: string[] = []
   /** Schedules currently on the simulated devices. */
   readonly schedules = new Map<string, SimSchedule>()
   /** Simulated time. Schedules take effect against it. */
@@ -114,17 +116,22 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
     return pollWithGetState(this, deviceIds)
   }
 
-  async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
+  async ensurePresets(params: EnsurePresetsParams): Promise<EnsurePresetsResult> {
     const { presets, clamps } = buildDevicePresets(this.caps(params.device_id), params)
     const d = this.device(params.device_id)
     const detail: Record<string, unknown> = {}
+    const deferred: PresetKey[] = []
+    const inUse = { occupied: params.occupied ?? false, activePreset: d.state.active_climate_preset_key, runningPresets: [params.runningPreset] }
     for (const { key, mode, heat, cool } of presets) {
+      const stored = d.presets.get(key) ?? null
+      if (stored && !samePreset(stored, { mode, heat, cool }) && presetProtected(key, inUse)) { deferred.push(key); continue }
+      if (!samePreset(stored, { mode, heat, cool })) this.presetWrites.push(`${stored ? "update" : "create"} ${key}`)
       d.presets.set(key, { mode, heat, cool })
       detail[key] = { mode, heat, cool }
     }
     d.fallback = params.fallback ?? "vacant"
     this.writes.push({ op: "ensurePresets", device_id: params.device_id, detail: { ...detail, fallback: d.fallback } })
-    return clamps
+    return { clamps, deferred }
   }
 
   private checkPreset(deviceId: string, key: string, limits: Limits) {
