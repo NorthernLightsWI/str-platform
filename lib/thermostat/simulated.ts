@@ -2,6 +2,7 @@
 
 import { assertPresetFitsDevice, buildDevicePresets, type DeviceCapabilities, type PresetMode } from "./capabilities"
 import { assertPresetWithinLimits, type Limits } from "./limits"
+import type { VacantKey } from "./setback"
 import {
   pollWithGetState,
   ScheduleMissingError,
@@ -18,7 +19,7 @@ import {
 
 type SimPreset = { mode: PresetMode; heat: number | null; cool: number | null }
 type SimCaps   = Omit<DeviceCapabilities, "currentMode">
-type SimDevice = { state: DeviceState; presets: Map<string, SimPreset>; caps: SimCaps }
+type SimDevice = { state: DeviceState; presets: Map<string, SimPreset>; caps: SimCaps; fallback: string }
 
 const FULL_CAPS: SimCaps = {
   canHeat: true, canCool: true, canAuto: true,
@@ -55,8 +56,12 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
       s.device_id === deviceId && Date.parse(s.starts_at) <= this.clock && this.clock < Date.parse(s.ends_at))
     const d = this.device(deviceId)
     if (running) d.state.active_climate_preset_key = running.preset
-    else if (ended && this.fallsBack) d.state.active_climate_preset_key = "vacant"
+    else if (ended && this.fallsBack) d.state.active_climate_preset_key = d.fallback
   }
+
+  /** The preset the device falls back to, and the stored setpoints of one of its presets. */
+  fallbackOf(id: string) { return this.device(id).fallback }
+  presetOf(id: string, key: string) { return this.device(id).presets.get(key) ?? null }
 
   setDevice(id: string, patch: Partial<DeviceState> = {}) {
     const existing = this.devices.get(id)
@@ -72,7 +77,7 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
       is_heating                  : false,
       is_cooling                  : false,
     }
-    this.devices.set(id, { state: { ...base, ...patch }, presets: existing?.presets ?? new Map(), caps: existing?.caps ?? FULL_CAPS })
+    this.devices.set(id, { state: { ...base, ...patch }, presets: existing?.presets ?? new Map(), caps: existing?.caps ?? FULL_CAPS, fallback: existing?.fallback ?? "vacant" })
   }
 
   setCapabilities(id: string, patch: Partial<SimCaps>) {
@@ -111,11 +116,14 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
 
   async ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]> {
     const { presets, clamps } = buildDevicePresets(this.caps(params.device_id), params)
-    const [occupied, vacant]  = presets.map(({ mode, heat, cool }) => ({ mode, heat, cool }))
     const d = this.device(params.device_id)
-    d.presets.set("occupied", occupied)
-    d.presets.set("vacant", vacant)
-    this.writes.push({ op: "ensurePresets", device_id: params.device_id, detail: { occupied, vacant } })
+    const detail: Record<string, unknown> = {}
+    for (const { key, mode, heat, cool } of presets) {
+      d.presets.set(key, { mode, heat, cool })
+      detail[key] = { mode, heat, cool }
+    }
+    d.fallback = params.fallback ?? "vacant"
+    this.writes.push({ op: "ensurePresets", device_id: params.device_id, detail: { ...detail, fallback: d.fallback } })
     return clamps
   }
 
@@ -127,7 +135,14 @@ export class SimulatedThermostatProvider implements ThermostatProvider {
 
   async setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void> {
     this.checkPreset(deviceId, presetKey, limits)
+    this.device(deviceId).state.active_climate_preset_key = presetKey
     this.writes.push({ op: "setPreset", device_id: deviceId, detail: { presetKey } })
+  }
+
+  async setFallback(deviceId: string, presetKey: VacantKey, limits: Limits): Promise<void> {
+    this.checkPreset(deviceId, presetKey, limits)
+    this.device(deviceId).fallback = presetKey
+    this.writes.push({ op: "setFallback", device_id: deviceId, detail: { presetKey } })
   }
 
   async createSchedule(params: CreateScheduleParams): Promise<string> {

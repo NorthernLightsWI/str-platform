@@ -6,8 +6,11 @@ import { createSeamProvider } from "./seam"
 import { DeviceRefusedError } from "./capabilities"
 import { bookingOfSchedule, clampPresets, scheduleName, ScheduleMissingError, type DeviceSchedule, type PresetClamp, type ThermostatProvider } from "./provider"
 import { isAutomationEnabled } from "@/lib/app-settings"
-import { limitsOf, minGapOf } from "./limits"
+import { limitsOf, minGapOf, toNumOrNull } from "./limits"
 import { loadClimateConfig } from "./load"
+import { longestWarmup, setbackFrom, VACANT_KEYS, warmupMinutes, weatherWindowMs, type VacantKey } from "./setback"
+import { getOutdoorTempF } from "@/lib/weather"
+import { localToUtc } from "./time"
 import { diffSchedules, ms, planWindows, SCHEDULE_GAP_MS, type ExistingRow, type Wanted } from "./schedule-plan"
 import { buildPropertyGroups } from "@/lib/property-groups"
 
@@ -35,6 +38,7 @@ type ReconcileAction = {
   seam_schedule_id?: string
   schedule_id     ?: string   // our thermostat_schedules row
 }
+type Applied = { fingerprint: string; fallback: VacantKey }
 type PlannedAction = ReconcileAction & {
   key    : string                // identifies this exact change for back-off
   grows ?: boolean
@@ -89,9 +93,10 @@ const iso = (t: number) => new Date(t).toISOString()
 
 export async function reconcileAll(
   forceDryRun = false,
-  deps: { admin?: ReturnType<typeof createAdminClient>; provider?: ThermostatProvider; now?: Date; sleep?: (ms: number) => Promise<void> } = {},
+  deps: { admin?: ReturnType<typeof createAdminClient>; provider?: ThermostatProvider; now?: Date; outdoor?: (lat: number | null, lon: number | null) => Promise<number | null>; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ReconcileResult[]> {
   const admin = deps.admin ?? createAdminClient()
+  const outdoor = deps.outdoor ?? ((lat, lon) => getOutdoorTempF(lat, lon))
   const sleep = deps.sleep ?? ((t: number) => new Promise<void>(r => setTimeout(r, t)))
 
   // Load master switch
@@ -108,7 +113,7 @@ export async function reconcileAll(
   // Load all visible, active properties with group info and POI
   const propData = await load("properties", (admin as any)
     .from("visible_properties")
-    .select("id, internal_name, external_name, parent_property_id, is_active")
+    .select("id, internal_name, external_name, parent_property_id, is_active, latitude, longitude")
     .eq("is_active", true))
 
   if (propData.length === 0) return []
@@ -125,6 +130,7 @@ export async function reconcileAll(
   const defCiTime     = text("default_checkin_time", "16:00:00")
   const defCoTime     = text("default_checkout_time", "11:00:00")
   const workspaceMode = text("seam_workspace_mode", "sandbox")
+  const setback       = setbackFrom(climateConfig.settings)
 
   // Load POI for check-in/check-out times per property
   const poiData = await load("check-in times", (admin as any)
@@ -171,7 +177,9 @@ export async function reconcileAll(
 
   // Date range: today → today + LOOKAHEAD_DAYS
   const now     = deps.now ?? new Date()
-  const fromStr  = new Date(now.getTime() - LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
+  // Far enough around to tell how long the current gap and the last planned one are.
+  const gapDays  = Math.ceil(Math.max(setback.minGapHours, setback.shallowGapHours) / 24) + 1
+  const fromStr  = new Date(now.getTime() - Math.max(LOOKBACK_DAYS, gapDays) * DAY_MS).toISOString().slice(0, 10)
   const endStr   = new Date(now.getTime() + LOOKAHEAD_DAYS * 86_400_000).toISOString().slice(0, 10)
 
   // Load bookings for all visible properties in lookahead window
@@ -180,7 +188,7 @@ export async function reconcileAll(
     .select("id, property_id, arrival, departure")
     .neq("status", "cancelled")
     .eq("is_block", false)
-    .lt("arrival", endStr)
+    .lt("arrival", new Date(now.getTime() + (LOOKAHEAD_DAYS + gapDays) * DAY_MS).toISOString().slice(0, 10))
     .gte("departure", fromStr))
 
   const knownBookings = new Set<string>(bookingData.map((b: any) => b.id))
@@ -223,6 +231,18 @@ export async function reconcileAll(
     if (f.response?.resolved_at) failures.delete(`${f.thermostat_id}|${f.request?.key}`)
     else                         failures.set(`${f.thermostat_id}|${f.request?.key}`, f)
   }
+
+  // What each device was last given: its presets and its fallback.
+  const appliedRows = thermostatIds.length > 0
+    ? await load("applied presets", (admin as any)
+        .from("visible_thermostat_events")
+        .select("thermostat_id, response, occurred_at")
+        .eq("action", "presets_applied")
+        .in("thermostat_id", thermostatIds)
+        .order("occurred_at", { ascending: true }))
+    : []
+  const appliedBy = new Map<string, Applied>()
+  for (const a of appliedRows) appliedBy.set(a.thermostat_id, { fingerprint: a.response?.fingerprint, fallback: a.response?.fallback })
 
   // Build Seam provider if we have an API key
   let provider: ThermostatProvider | null = deps.provider ?? null
@@ -270,19 +290,41 @@ export async function reconcileAll(
       freeze_floor : settings.freeze_floor,
       limits,
       min_gap_f    : minGapOf(climateConfig.settings),
+      shallow_heat   : setback.shallowHeatF,
+      shallow_cool   : setback.shallowCoolF,
+      vacant_cool_cap: setback.coolCapF,
     }
     const planned = clampPresets(presetParams)
     result.clamps = planned.clamps
 
     const poi  = poiByProperty.get(prop.id)
+    const checkIn = poi?.check_in_time ?? defCiTime
+
+    // The weather is only asked for when a check-in is close enough for it to matter.
+    const withinMs = weatherWindowMs(setback, settings.warmup_minutes)
+    const soon     = groupBookings.some(b => {
+      try { const t = ms(localToUtc(b.arrival, checkIn, tz)) - now.getTime(); return t > 0 && t <= withinMs } catch { return false }
+    })
+    const place    = prop.latitude != null && prop.longitude != null ? prop : propData.find((p: any) => p.id === prop.parent_property_id)
+    const tempF    = soon ? await outdoor(toNumOrNull(place?.latitude), toNumOrNull(place?.longitude)).catch(() => null) : null
+    const keepStarts = new Map<string, number>()
+    for (const t of propThermostats) for (const r of schedulesByThermostat.get(t.id) ?? []) {
+      if (r.booking_id) keepStarts.set(r.booking_id, Math.min(ms(r.starts_at), keepStarts.get(r.booking_id) ?? Infinity))
+    }
     const plan = planWindows(groupBookings, {
-      checkIn      : poi?.check_in_time  ?? defCiTime,
+      checkIn,
       checkOut     : poi?.check_out_time ?? defCoTime,
       tz,
       warmupMinutes: settings.warmup_minutes,
       bufferMinutes: settings.checkout_buffer_minutes,
       now          : now.getTime(),
+      setback,
+      near         : { withinMs, minutes: warmupMinutes(settings.warmup_minutes, tempF, setback), longestMinutes: longestWarmup(setback, settings.warmup_minutes) },
+      keepStarts,
+      horizon      : endStr,
     })
+    // While the setpoints are kept through a short gap, the fallback stays whatever it is.
+    const wantFallback: VacantKey | null = plan.gap === "hold" ? null : plan.gap === "shallow" ? "vacant_shallow" : "vacant"
     const held = new Set(plan.problems.flatMap(p => p.booking_ids))
     for (const p of plan.problems) {
       const msg = `booking ${p.booking_ids.join(", ")}: ${p.message}`
@@ -350,7 +392,7 @@ export async function reconcileAll(
       }
 
       const isVacant = async (p: ThermostatProvider) =>
-        (await p.getState(thermostat.seam_device_id)).active_climate_preset_key === "vacant"
+        VACANT_KEYS.includes((await p.getState(thermostat.seam_device_id)).active_climate_preset_key ?? "")
       /** The device follows a few seconds after the schedule ends. */
       const fellBack = async (p: ThermostatProvider): Promise<boolean> => {
         for (let i = 0; i < FALLBACK_CHECKS; i++) {
@@ -537,7 +579,17 @@ export async function reconcileAll(
         })
       }
 
-      // A schedule activates the "occupied" preset and falls back to "vacant", so the presets
+      const fingerprint = JSON.stringify(presetParams)
+      let   applied     = appliedBy.get(thermostat.id) ?? null
+      const recordApplied = async (a: Applied) => {
+        applied = a
+        await (admin as any).from("thermostat_events").insert({
+          property_id: prop.id, thermostat_id: thermostat.id, occurred_at: now.toISOString(),
+          action: "presets_applied", request: presetParams, response: a, source: "cron",
+        })
+      }
+
+      // A schedule activates the "occupied" preset and falls back to a vacant one, so the presets
       // must be on the device, and fit it, before any schedule is created. Runs at most once.
       let prepared: boolean | null = null
       const preparePresets = async (): Promise<boolean> => {
@@ -545,9 +597,11 @@ export async function reconcileAll(
         prepared = false
         if (!live || backedOff(presetsKey)) return prepared
         try {
-          await logClamps(await live.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams }))
+          const fallback = wantFallback ?? applied?.fallback ?? "vacant"
+          await logClamps(await live.ensurePresets({ device_id: thermostat.seam_device_id, ...presetParams, fallback }))
           prepared = true
           await succeed(presetsKey)
+          if (applied?.fingerprint !== fingerprint || applied?.fallback !== fallback) await recordApplied({ fingerprint, fallback })
         } catch (err) {
           const msg     = err instanceof Error ? err.message : String(err)
           const refused = err instanceof DeviceRefusedError
@@ -619,6 +673,33 @@ export async function reconcileAll(
           }
         }
         return ok
+      }
+
+      // A device the app has already set up follows the settings and the gap it is heading for.
+      // Before the schedule changes below, so one that ends now falls back to the right preset.
+      if (live && applied) {
+        const before = (applied as Applied).fallback
+        if ((applied as Applied).fingerprint !== fingerprint) await preparePresets()
+        const key = `fallback_preset|${wantFallback}|${fingerprint}`
+        if (wantFallback && before !== wantFallback && !backedOff(key)) {
+          try {
+            // Already done if the presets were just written with it.
+            if ((applied as Applied).fallback !== wantFallback) {
+              await live.setFallback(thermostat.seam_device_id, wantFallback, limits)
+            }
+            // Empty right now: the new setback applies at once, unless somebody chose something else.
+            if (!plan.wanted.some(w => w.start <= nowMs && nowMs < w.end)) {
+              const active = (await live.getState(thermostat.seam_device_id)).active_climate_preset_key
+              if (active !== wantFallback && VACANT_KEYS.includes(active ?? "")) {
+                await live.setPreset(thermostat.seam_device_id, wantFallback, limits)
+              }
+            }
+            await succeed(key)
+            if ((applied as Applied).fallback !== wantFallback) await recordApplied({ fingerprint: (applied as Applied).fingerprint, fallback: wantFallback })
+          } catch (err) {
+            await fail(key, "set_fallback", err instanceof Error ? err.message : String(err))
+          }
+        }
       }
 
       // Presets and our rows first. A create that cannot get them is not attempted, and nothing

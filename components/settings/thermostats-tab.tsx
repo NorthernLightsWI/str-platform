@@ -13,7 +13,7 @@ import {
   getThermostatEvents,
 } from "@/app/actions/thermostats"
 import Link from "next/link"
-import { AlertSettingsCard, ClimateLimitsCard, type ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
+import { AlertSettingsCard, ClimateLimitsCard, SetbackCard, type ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
 import type { SettingsMap } from "@/lib/thermostat/limits"
 import type { SeamDevice } from "@/lib/thermostat/provider"
 
@@ -677,6 +677,8 @@ export function ThermostatsTab({
       />
 
       <ClimateLimitsCard properties={climateProperties} settings={alertSettings} />
+
+      <SetbackCard settings={alertSettings} />
 
       <AlertSettingsCard settings={alertSettings} webhookSecretSet={webhookSecretSet} />
 

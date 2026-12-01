@@ -5,6 +5,7 @@
 // written with a value it would reject or silently change.
 
 import { clampSetpoints, FREEZE_FLOOR_F, toNum, toNumOrNull, type ClampRecord, type Limits } from "./limits"
+import { shallowPair, type VacantKey } from "./setback"
 
 export type PresetMode = "heat_cool" | "heat" | "cool"
 export type Range      = { min: number; max: number }
@@ -19,14 +20,16 @@ export type DeviceCapabilities = {
   minGapF    : number
 }
 
+export type PresetKey = "occupied" | VacantKey
+
 export type DevicePreset = {
-  key : "occupied" | "vacant"
+  key : PresetKey
   mode: PresetMode
   heat: number | null             // null = this mode has no heat setpoint
   cool: number | null
 }
 
-export type PresetClamp = ClampRecord & { preset: "occupied" | "vacant" }
+export type PresetClamp = ClampRecord & { preset: PresetKey }
 
 export type PresetInput = {
   occupied_heat: number
@@ -36,6 +39,38 @@ export type PresetInput = {
   freeze_floor : number
   limits       : Limits
   min_gap_f    : number
+  shallow_heat     ?: number   // both set: the shallow vacant preset is built too
+  shallow_cool     ?: number
+  vacant_cool_cap  ?: number   // highest cool setpoint of any vacant preset
+}
+
+/**
+ * The setpoints to build, fitted to the limits. Vacant cool is capped; if the gap would push it over
+ * the cap, vacant heat gives way instead, never below the freeze floor.
+ */
+export function targetPairs(p: PresetInput, o: { minGapF: number; floor: number; coolMaxF?: number }) {
+  const vacant = { heat: p.vacant_heat, cool: p.vacant_cool }
+  const raw: { key: PresetKey; heat: number; cool: number }[] = [
+    { key: "occupied", heat: p.occupied_heat, cool: p.occupied_cool },
+    { key: "vacant", ...vacant },
+  ]
+  if (p.shallow_heat !== undefined && p.shallow_cool !== undefined) {
+    raw.push({ key: "vacant_shallow", ...shallowPair(vacant, { shallowHeatF: p.shallow_heat, shallowCoolF: p.shallow_cool }) })
+  }
+  return raw.map(({ key, heat, cool }) => {
+    const cap = key === "occupied" || p.vacant_cool_cap === undefined
+      ? Infinity
+      : Math.max(p.limits.coolMinF, Math.min(p.vacant_cool_cap, o.coolMaxF ?? Infinity))
+    const clamps: ClampRecord[] = cool > cap ? [{ field: "cool", from: cool, to: cap, reason: "cool_cap" }] : []
+    const fit    = clampSetpoints({ heat, cool: Math.min(cool, cap) }, p.limits, { minGapF: o.minGapF, freezeFloorF: o.floor })
+    clamps.push(...fit.clamps)
+    if (fit.cool > cap) {
+      const heatTo = Math.max(o.floor, cap - o.minGapF), coolTo = heatTo + o.minGapF
+      clamps.push({ field: "heat", from: fit.heat, to: heatTo, reason: "min_gap" }, { field: "cool", from: fit.cool, to: coolTo, reason: "cool_cap" })
+      fit.heat = heatTo; fit.cool = coolTo
+    }
+    return { key, cap, rawCool: Math.min(cool, cap), capClamp: clamps.find(c => c.reason === "cool_cap") ?? null, heat: fit.heat, cool: fit.cool, clamps }
+  })
 }
 
 /** The device cannot safely hold what we want. Nothing was written. */
@@ -109,26 +144,27 @@ export function buildDevicePresets(caps: DeviceCapabilities, p: PresetInput): {
   const clamps : PresetClamp[]  = []
   const presets: DevicePreset[] = []
 
-  for (const key of ["occupied", "vacant"] as const) {
-    // A single-side preset has no gap to keep.
-    const gap    = mode === "heat_cool" ? Math.max(p.min_gap_f, caps.minGapF) : 0
-    const raw    = { heat: p[`${key}_heat`], cool: p[`${key}_cool`] }
-    const fitted = clampSetpoints(raw, p.limits, { minGapF: gap, freezeFloorF: floor })   // throws on non-numbers
-    const preset: DevicePreset = { key, mode, heat: null, cool: null }
-
-    if (mode !== "cool") preset.heat = fitted.heat
-    if (mode === "heat_cool") preset.cool = fitted.cool
+  // A single-side preset has no gap to keep.
+  const gap = mode === "heat_cool" ? Math.max(p.min_gap_f, caps.minGapF) : 0
+  for (const t of targetPairs(p, { minGapF: gap, floor, coolMaxF: caps.coolRange?.max })) {   // throws on non-numbers
+    if (mode === "heat_cool" && t.cool > t.cap) {
+      throw new DeviceRefusedError("cool_cap", `preset "${t.key}" cannot keep ${gap}°F between heat and cool under the ${t.cap}°F cool cap`)
+    }
+    const preset: DevicePreset = { key: t.key, mode, heat: null, cool: null }
+    if (mode !== "cool") preset.heat = t.heat
+    if (mode === "heat_cool") preset.cool = t.cool
     if (mode === "cool") {
       // Not taken from the pair: the unused heat value must not move it. The floor still applies.
-      const limited = Math.max(raw.cool, p.limits.coolMinF)
+      const limited = Math.max(t.rawCool, p.limits.coolMinF)
       preset.cool   = Math.max(limited, floor)
-      if (limited !== raw.cool)    clamps.push({ preset: key, field: "cool", from: raw.cool, to: limited, reason: "cool_limit_min" })
-      if (preset.cool !== limited) clamps.push({ preset: key, field: "cool", from: limited, to: preset.cool, reason: "freeze_floor" })
+      if (t.capClamp)              clamps.push({ ...t.capClamp, preset: t.key })
+      if (limited !== t.rawCool)   clamps.push({ preset: t.key, field: "cool", from: t.rawCool, to: limited, reason: "cool_limit_min" })
+      if (preset.cool !== limited) clamps.push({ preset: t.key, field: "cool", from: limited, to: preset.cool, reason: "freeze_floor" })
     }
 
-    clamps.push(...fitted.clamps
+    clamps.push(...t.clamps
       .filter(c => mode === "heat_cool" || (mode === "heat" && c.field === "heat"))
-      .map(c => ({ ...c, preset: key })))
+      .map(c => ({ ...c, preset: t.key })))
     presets.push(preset)
   }
 

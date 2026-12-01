@@ -94,7 +94,7 @@ export type ClampRecord = {
   field : "heat" | "cool"
   from  : number
   to    : number
-  reason: "heat_limit_max" | "freeze_floor" | "cool_limit_min" | "min_gap"
+  reason: "heat_limit_max" | "freeze_floor" | "cool_limit_min" | "min_gap" | "cool_cap"
 }
 
 export type ClampResult = { heat: number; cool: number; clamps: ClampRecord[] }

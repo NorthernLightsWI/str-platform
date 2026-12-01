@@ -1,6 +1,7 @@
 import { Seam } from "seam"
 import { assertPresetFitsDevice, buildDevicePresets, parseSeamCapabilities } from "./capabilities"
 import { assertPresetWithinLimits, toNumOrNull, type Limits } from "./limits"
+import type { VacantKey } from "./setback"
 import {
   pollWithGetState,
   ScheduleMissingError,
@@ -14,6 +15,8 @@ import {
   type DeviceSchedule,
   type ScheduleChange,
 } from "./provider"
+
+const PRESET_NAMES = { occupied: "Occupied", vacant: "Vacant", vacant_shallow: "Vacant (shallow)" }
 
 /** HTTP status of a Seam API error; null for network failures and anything else. */
 function statusOf(err: unknown): number | null {
@@ -91,6 +94,11 @@ export class SeamThermostatProvider implements ThermostatProvider {
     })
   }
 
+  async setFallback(deviceId: string, presetKey: VacantKey, limits: Limits): Promise<void> {
+    await this.checkPreset(deviceId, presetKey, limits)
+    await this.client.thermostats.setFallbackClimatePreset({ device_id: deviceId, climate_preset_key: presetKey })
+  }
+
   async createSchedule(params: CreateScheduleParams): Promise<string> {
     await this.checkPreset(params.device_id, params.climate_preset_key, params.limits)
     const schedule = await this.client.thermostats.schedules.create({
@@ -153,7 +161,7 @@ export class SeamThermostatProvider implements ThermostatProvider {
       const body = {
         device_id         : device_id,
         climate_preset_key: preset.key,
-        name              : preset.key === "occupied" ? "Occupied" : "Vacant",
+        name              : PRESET_NAMES[preset.key],
         hvac_mode_setting : preset.mode,
         ...(preset.heat !== null && { heating_set_point_fahrenheit: preset.heat }),
         ...(preset.cool !== null && { cooling_set_point_fahrenheit: preset.cool }),
@@ -165,10 +173,10 @@ export class SeamThermostatProvider implements ThermostatProvider {
       }
     }
 
-    // Set vacant as the fallback so the device stays in energy-save mode between schedules.
+    // The fallback keeps the device in energy-save mode between schedules.
     await this.client.thermostats.setFallbackClimatePreset({
       device_id         : device_id,
-      climate_preset_key: "vacant",
+      climate_preset_key: params.fallback ?? "vacant",
     })
 
     return clamps

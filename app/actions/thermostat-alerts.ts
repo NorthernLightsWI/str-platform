@@ -16,6 +16,8 @@ import {
   type OverrideKey,
 } from "@/lib/thermostat/limits"
 
+import { guardSetbackEntry, SETBACK_FIELDS, SETBACK_KEYS, validateSetback } from "@/lib/thermostat/setback"
+
 type Result = { ok?: boolean; error?: string }
 
 async function currentUser() {
@@ -127,14 +129,15 @@ export async function saveThermostatAlertSettings(entries: Record<string, string
     await requireAdmin()
     const limitSettings = new Map(LIMIT_KEYS.map(k => [LIMIT_FIELDS[k].setting, k]))
     const thresholds    = new Map(Object.values(THRESHOLD_FIELDS).map(f => [f.setting, f]))
+    const setbackSettings = new Set(SETBACK_KEYS.map(k => SETBACK_FIELDS[k].setting))
     const values: Record<string, unknown> = {}
 
     for (const [key, raw] of Object.entries(entries)) {
       const text  = String(raw).trim()
-      const guard = guardSettingEntry(key, text)
+      const guard = guardSettingEntry(key, text) ?? guardSetbackEntry(key, text)
       if (guard) return { error: guard }
 
-      if (limitSettings.has(key) || key === MIN_GAP_SETTING) {
+      if (limitSettings.has(key) || key === MIN_GAP_SETTING || setbackSettings.has(key)) {
         values[key] = Number(text)
       } else if (thresholds.has(key)) {
         const f = thresholds.get(key)!
@@ -161,6 +164,8 @@ export async function saveThermostatAlertSettings(entries: Record<string, string
     const climate = effectiveClimate(merged, null)
     const problem = validateClimate(Object.fromEntries(LIMIT_KEYS.map(k => [k, climate[k].value])) as Record<OverrideKey, number>)
     if (problem) return { error: problem }
+    const setbackProblem = validateSetback(merged)
+    if (setbackProblem) return { error: setbackProblem }
 
     const freezeWarn = toNumOrNull(merged.alert_freeze_warning_f), freezeCrit = toNumOrNull(merged.alert_freeze_critical_f)
     if (freezeWarn !== null && freezeCrit !== null && freezeCrit > freezeWarn) return { error: "Freeze critical must not be above freeze warning" }

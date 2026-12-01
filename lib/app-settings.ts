@@ -1,6 +1,7 @@
 // One writer for app_settings, so every save path applies the same guards and value types.
 
 import { guardSettingEntry } from "@/lib/thermostat/limits"
+import { guardSetbackEntry } from "@/lib/thermostat/setback"
 import type { Admin } from "@/lib/thermostat/load"
 
 /** Always stored as a JSON boolean, never the string "true"/"false". */
@@ -30,7 +31,7 @@ export async function writeAppSettings(
   entries: Record<string, string | boolean>,
 ): Promise<{ ok?: boolean; error?: string }> {
   for (const [key, value] of Object.entries(entries)) {
-    const guard = guardSettingEntry(key, value)
+    const guard = guardSettingEntry(key, value) ?? guardSetbackEntry(key, value)
     if (guard) return { error: guard }
   }
   for (const [key, value] of Object.entries(entries)) {

@@ -10,6 +10,7 @@ import {
   type Band,
   type Limits,
 } from "@/lib/thermostat/limits"
+import { targetPairs } from "@/lib/thermostat/capabilities"
 import { occupancyAt, type Occupancy } from "./occupancy"
 import type {
   AlertDetails,
@@ -98,6 +99,19 @@ type Env = {
   scheduled: AlertDetails["scheduled_setpoint"]
 }
 
+/** The vacant setpoints the device was given: shallow or deep, with the cool cap. */
+function vacantTarget(ctx: ThermostatContext, s: NonNullable<ThermostatContext["settings"]>, limits: Limits) {
+  const pairs = targetPairs(
+    {
+      occupied_heat: s.occupied_heat, occupied_cool: s.occupied_cool, vacant_heat: s.vacant_heat, vacant_cool: s.vacant_cool,
+      freeze_floor: s.freeze_floor, limits, min_gap_f: ctx.minGapF,
+      shallow_heat: ctx.setback?.shallowHeatF, shallow_cool: ctx.setback?.shallowCoolF, vacant_cool_cap: ctx.setback?.coolCapF,
+    },
+    { minGapF: ctx.minGapF, floor: Math.max(FREEZE_FLOOR_F, s.freeze_floor) },
+  )
+  return pairs.find(p => p.key === (ctx.vacantPreset ?? "vacant")) ?? pairs.find(p => p.key === "vacant")!
+}
+
 function buildEnv(ctx: ThermostatContext, now: Date): Env {
   const nowMs   = now.getTime()
   const staleMs = ctx.thresholds.staleMinutes * MIN_MS
@@ -120,11 +134,9 @@ function buildEnv(ctx: ThermostatContext, now: Date): Env {
   if (ctx.settings) {
     const s      = ctx.settings
     const active = ctx.activeSchedules.some(a => Date.parse(a.starts_at) <= nowMs && nowMs < Date.parse(a.ends_at))
-    const pair   = clampSetpoints(
-      active ? { heat: s.occupied_heat, cool: s.occupied_cool } : { heat: s.vacant_heat, cool: s.vacant_cool },
-      limits,
-      { minGapF: ctx.minGapF, freezeFloorF: s.freeze_floor },
-    )
+    const pair   = active
+      ? clampSetpoints({ heat: s.occupied_heat, cool: s.occupied_cool }, limits, { minGapF: ctx.minGapF, freezeFloorF: s.freeze_floor })
+      : vacantTarget(ctx, s, limits)
     scheduled = {
       climate   : active ? "occupied" : "vacant",
       heat_f    : pair.heat,
@@ -336,7 +348,7 @@ function vacantDrift(e: Env): RuleResult {
   if (e.indoor === null) return unknown(type, "No current indoor temperature")
   const s = e.ctx.settings
   const target = s
-    ? clampSetpoints({ heat: s.vacant_heat, cool: s.vacant_cool }, e.limits, { minGapF: e.ctx.minGapF, freezeFloorF: s.freeze_floor }).heat
+    ? vacantTarget(e.ctx, s, e.limits).heat
     : e.heat
   if (target === null) return unknown(type, "No vacant heat setpoint")
   const below = target - e.indoor

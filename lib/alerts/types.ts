@@ -1,3 +1,4 @@
+import type { SetbackSettings, VacantKey } from "@/lib/thermostat/setback"
 // Shared types and thresholds for the alerts engine. Pure and client-safe.
 
 import { toNum, type Band, type EffectiveClimate, type SettingsMap } from "@/lib/thermostat/limits"
@@ -75,6 +76,8 @@ export type ThermostatContext = {
   activeSchedules: { starts_at: string; ends_at: string }[]
   settings       : ThermostatPropertySettings | null
   climate        : EffectiveClimate
+  setback     ?: SetbackSettings
+  vacantPreset?: VacantKey       // the setback the device was last given
   minGapF        : number
   thresholds     : Thresholds
 }

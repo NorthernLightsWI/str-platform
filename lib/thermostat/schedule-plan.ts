@@ -2,10 +2,12 @@
 // Pure module. All times are compared as instants (ms), never as text: Postgres returns
 // "2026-01-15T22:00:00+00:00" where JS produces "2026-01-15T22:00:00.000Z".
 
+import { classifyGap, type GapClass, type SetbackSettings } from "./setback"
 import { localToUtc } from "./time"
 
 export type Wanted       = {
   start: number; end: number; booking_id: string | null; booking_ids: string[]
+  ownEnd?: number   // where it would end if the setpoints were not kept through the gap after it
   stays?: { id: string; start: number; checkIn: number; checkOut: number }[]   // start = check-in minus warm-up
 }
 
@@ -47,9 +49,16 @@ export const ms = (iso: string) => new Date(iso).getTime()
  */
 export function planWindows(
   bookings: Array<{ arrival: string; departure: string; booking_id: string }>,
-  o: { checkIn: string; checkOut: string; tz: string; warmupMinutes: number; bufferMinutes: number; now: number },
-): { wanted: Wanted[]; problems: PlanProblem[] } {
-  const stays   : { id: string; checkIn: number; checkOut: number }[] = []
+  o: {
+    checkIn: string; checkOut: string; tz: string; warmupMinutes: number; bufferMinutes: number; now: number
+    setback   ?: Pick<SetbackSettings, "minGapHours" | "shallowGapHours">
+    /** Close check-ins: their warm-up now, and the longest one that may be kept (see setback.ts). */
+    near      ?: { withinMs: number; minutes: number; longestMinutes: number }
+    keepStarts?: Map<string, number>   // booking → start of the schedule it already has
+    horizon   ?: string                // arrivals from this date on only count for gaps
+  },
+): { wanted: Wanted[]; problems: PlanProblem[]; gap: GapClass } {
+  const stays   : { id: string; arrival: string; checkIn: number; checkOut: number; start: number }[] = []
   const problems: PlanProblem[] = []
 
   for (const b of bookings) {
@@ -67,7 +76,13 @@ export function planWindows(
       }
       continue
     }
-    stays.push({ id: b.booking_id, checkIn, checkOut })
+    let start = checkIn - o.warmupMinutes * 60_000
+    if (o.near && checkIn > o.now && checkIn - o.now <= o.near.withinMs) {
+      start = Math.min(start, checkIn - o.near.minutes * 60_000)
+      const kept = o.keepStarts?.get(b.booking_id)
+      if (kept !== undefined && kept < start && kept >= checkIn - o.near.longestMinutes * 60_000) start = kept
+    }
+    stays.push({ id: b.booking_id, arrival: b.arrival, checkIn, checkOut, start })
   }
   stays.sort((a, b) => a.checkIn - b.checkIn || a.id.localeCompare(b.id))
 
@@ -78,22 +93,37 @@ export function planWindows(
     else groups.push({ checkIn: s.checkIn, checkOut: s.checkOut, stays: [s] })
   }
   const warmup = o.warmupMinutes * 60_000
-  const all: Wanted[] = groups.map(g => ({
-    start      : g.checkIn  - warmup,
+  // Gaps are measured with the saved warm-up, so the weather never changes what kind of gap it is.
+  const gapAfter = (i: number) => (i + 1 < groups.length ? groups[i + 1].checkIn - warmup - groups[i].checkOut : null)
+  const classOf  = (gapMs: number | null): GapClass => (o.setback ? classifyGap(gapMs, o.setback) : "deep")
+
+  const all = groups.map((g, i) => ({
+    start      : Math.min(...g.stays.map(s => s.start)),
     end        : g.checkOut + o.bufferMinutes * 60_000,
     booking_id : g.stays[0].id,
     booking_ids: g.stays.map(s => s.id),
-    stays      : g.stays.map(s => ({ ...s, start: s.checkIn - warmup })),
+    stays      : g.stays.map(({ id, checkIn, checkOut, start }) => ({ id, checkIn, checkOut, start })),
+    hold       : classOf(gapAfter(i)) === "hold",
+    beyond     : o.horizon !== undefined && g.stays[0].arrival >= o.horizon,
   }))
 
   // Keep the gap by ending the earlier schedule sooner, never by cutting the later stay's warm-up.
-  const spaced: Wanted[] = []
-  for (const w of all.reverse()) {
+  // When the empty time is too short to set back, it is kept going up to the next one instead.
+  const spaced: (Wanted & { beyond: boolean })[] = []
+  for (const { hold, ...w } of [...all].reverse()) {
     const next = spaced[0]
-    const end  = next ? Math.min(w.end, next.start - SCHEDULE_GAP_MS) : w.end
-    if (end > w.start) spaced.unshift({ ...w, end })
+    const last = next ? next.start - SCHEDULE_GAP_MS : Infinity
+    const end  = next && hold ? last : Math.min(w.end, last)
+    if (end > w.start) spaced.unshift(end > w.end ? { ...w, end, ownEnd: w.end } : { ...w, end })
   }
-  return { wanted: spaced.filter(w => w.end > o.now), problems }
+
+  // The gap that matters now: the one we are in, or the one after the stay that is under way.
+  const n     = groups.findIndex(g => g.checkOut > o.now)
+  const inGap = n >= 0 && all[n].start > o.now
+  const gap   = n < 0 ? "deep" : inGap ? (n > 0 ? classOf(gapAfter(n - 1)) : "deep") : classOf(gapAfter(n))
+
+  const wanted = spaced.filter(w => w.end > o.now && !w.beyond).map(({ beyond: _, ...w }) => w)
+  return { wanted, problems, gap }
 }
 
 /**
@@ -193,6 +223,8 @@ export function diffSchedules<R extends ExistingRow>(
   const drafts = new Set(open.filter(r => !real(r)))
   wanted.forEach((w, i) => {
     if (rowsIn(i).length > 0) return
+    // Already set back: a booking that made the gap short later does not heat it again early.
+    if (w.ownEnd !== undefined && w.ownEnd <= now) return
     const row = [...drafts].find(r => ownIdx(r) === i) ?? [...drafts].find(r => at(r) === w.start) ?? null
     if (row) drafts.delete(row)
     diff.creates.push({ wanted: w, row })

@@ -4,6 +4,7 @@ import { createAdminClient } from "@/lib/supabase/admin"
 import { getOutdoorTempF } from "@/lib/weather"
 import { minGapOf, toNumOrNull, type SettingsMap } from "@/lib/thermostat/limits"
 import { loadClimateConfig, type Admin } from "@/lib/thermostat/load"
+import { setbackFrom } from "@/lib/thermostat/setback"
 import { staysFromBookings } from "./occupancy"
 import { evaluateThermostat, isEligible } from "./rules"
 import { syncAlerts, type AlertStore, type SyncSummary } from "./sync"
@@ -96,7 +97,7 @@ export async function loadContexts(
     const group  = members.get(unitId) ?? [prop.id]
     const place  = prop.latitude != null && prop.longitude != null ? prop : byId.get(unitId)
 
-    const [recent, lastOnline, adjustments, outdoorTempF] = await Promise.all([
+    const [recent, lastOnline, adjustments, outdoorTempF, applied] = await Promise.all([
       // Newest first so the row cap can only drop the oldest samples.
       rows("readings", db.from("visible_thermostat_readings").select("*").eq("thermostat_id", t.id)
         .gte("recorded_at", since).lte("recorded_at", now.toISOString()).order("recorded_at", { ascending: false }).limit(1000)),
@@ -105,6 +106,8 @@ export async function loadContexts(
       rows("adjustments", db.from("visible_thermostat_events").select("occurred_at, request").eq("thermostat_id", t.id)
         .eq("action", "thermostat.manually_adjusted").gte("occurred_at", since).order("occurred_at", { ascending: false }).limit(500)),
       outdoor(toNumOrNull(place?.latitude), toNumOrNull(place?.longitude)),
+      rows("applied presets", db.from("visible_thermostat_events").select("response, occurred_at").eq("thermostat_id", t.id)
+        .eq("action", "presets_applied").order("occurred_at", { ascending: false }).limit(1)),
     ])
 
     return {
@@ -122,6 +125,8 @@ export async function loadContexts(
       settings       : settingsByProp.get(prop.id) ?? null,
       climate        : climateFor(prop.id),
       minGapF        : minGapOf(settings),
+      setback        : setbackFrom(settings),
+      vacantPreset   : (applied[0] as any)?.response?.fallback === "vacant_shallow" ? "vacant_shallow" : "vacant",
       thresholds,
     }
   }))

@@ -22,6 +22,7 @@ import { ingestSeamEvent, pollThermostats } from "../lib/thermostat/ingest"
 import { buildDevicePresets, DeviceRefusedError, parseSeamCapabilities, type DeviceCapabilities } from "../lib/thermostat/capabilities"
 import { clampSetpoints, effectiveClimate, guardSettingEntry, validateClimate, LIMIT_KEYS } from "../lib/thermostat/limits"
 import { reconcileAll } from "../lib/thermostat/reconcile"
+import { classifyGap, setbackFrom, SETBACK_FIELDS, SETBACK_KEYS, validateSetback, warmupMinutes } from "../lib/thermostat/setback"
 import { diffSchedules, planWindows } from "../lib/thermostat/schedule-plan"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
 import { SimulatedThermostatProvider } from "../lib/thermostat/simulated"
@@ -66,6 +67,8 @@ type World = { db: FakeSupabase; admin: any; provider: SimulatedThermostatProvid
 function newWorld(): World {
   const db = new FakeSupabase()
   db.add("app_settings", { key: "thermostat_timezone", value: "America/Chicago" })
+  // Setback policy out of the way: these checks are about everything else. See policyWorld().
+  for (const [key, value] of [["setback_min_gap_hours", 0], ["setback_shallow_gap_hours", 0], ["vacant_cool_cap_f", 90]] as const) db.add("app_settings", { key, value })
   return { db, admin: db as any, provider: new SimulatedThermostatProvider() }
 }
 
@@ -510,7 +513,8 @@ const addBooking = (w: World, arrival: string, departure: string, id?: string) =
 async function reconcileAt(w: World, when: string, dry = false) {
   w.provider.writes.length = 0
   w.provider.clock = Date.parse(when)
-  const [r] = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: new Date(when), sleep: async () => {} })
+  const [r] = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: new Date(when), sleep: async () => {},
+    outdoor: async () => { (w as any).outdoorCalls = ((w as any).outdoorCalls ?? 0) + 1; return (w as any).outdoorF ?? null } })
   asPostgres(w)
   return { r, ops: w.provider.writes.map(x => x.op).join(",") || "none", acts: r.actions.map(a => a.type).join(",") || "none" }
 }
@@ -1278,6 +1282,298 @@ async function capabilities() {
   }
 }
 
+// ── Setback policy ───────────────────────────────────────────────────────────
+async function setbackPolicy() {
+  const policyWorld = (patch: Record<string, unknown> = {}, times: { in?: string; out?: string } = {}) => {
+    const w = stayWorld(patch)
+    for (const k of ["setback_min_gap_hours", "setback_shallow_gap_hours", "vacant_cool_cap_f"]) {
+      w.db.tables.app_settings = w.db.rows("app_settings").filter(r => r.key !== k)
+    }
+    Object.assign(w.db.rows("property_operational_info")[0], { check_in_time: times.in ?? "16:00:00", check_out_time: times.out ?? "11:00:00" })
+    return w
+  }
+  const at = (base: string, min: number) => new Date(Date.parse(base) + min * MIN).toISOString()
+  const D  = "dev-t1"
+  const presetNow  = async (w: World) => (await w.provider.getState(D)).active_climate_preset_key
+  const pairOf     = (w: World, key: string) => { const p = w.provider.presetOf(D, key); return p ? `${p.heat}/${p.cool}` : "none" }
+  /** Hourly runs; the writes after the first one, with the hour they happened. */
+  const hourly = async (w: World, from: string, hours: number) => {
+    const out: string[] = []
+    for (let h = 1; h <= hours; h++) { const x = await reconcileAt(w, at(from, h * 60)); if (x.ops !== "none") out.push(`${h}h:${x.ops}`); if (x.r.errors.length) out.push(`${h}h:ERROR ${x.r.errors[0]}`) }
+    return out.join(" ") || "none"
+  }
+
+  // ── 1 and 2: what kind of gap ──
+  const plan = (stays: [string, string][], out: string, o: Record<string, unknown> = {}) => planWindows(
+    stays.map(([arrival, departure], i) => ({ arrival, departure, booking_id: `b${i}` })),
+    { checkIn: "16:00:00", checkOut: out, tz: "America/Chicago", warmupMinutes: 180, bufferMinutes: 0, now: Date.parse(T0), setback: { minGapHours: 24, shallowGapHours: 48 }, ...o },
+  )
+  const ends  = (p: ReturnType<typeof plan>) => p.wanted.map(w => new Date(w.end).toISOString().slice(5, 16)).join(" ")
+  const DURING = { now: Date.parse("2026-01-17T00:00:00Z") }   // stay 1 under way
+  // Warm-up starts 13:00 local, so check-out at 13:00 the day before is exactly 24 hours.
+  for (const [out, name, cls, end] of [
+    ["13:01:00", "23h59m", "hold", "01-19T18:58"], ["13:00:00", "exactly 24h", "shallow", "01-18T19:00"], ["12:59:00", "24h01m", "shallow", "01-18T18:59"],
+  ]) {
+    const p = plan([["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]], out, DURING)
+    check("setback", `gap ${name}: ${cls}`, `${cls}, stay 1 ends ${end}`, `${p.gap}, stay 1 ends ${ends(p).split(" ")[0]}`)
+  }
+  for (const [out, name, cls] of [["13:01:00", "47h59m", "shallow"], ["13:00:00", "exactly 48h", "deep"], ["12:59:00", "48h01m", "deep"]]) {
+    const p = plan([["2026-01-16", "2026-01-18"], ["2026-01-20", "2026-01-21"]], out, DURING)
+    check("setback", `gap ${name}: ${cls}`, `${cls}, not kept`, `${p.gap}, ${p.wanted[0].ownEnd === undefined ? "not kept" : "kept"}`)
+  }
+  for (const [hours, cls] of [[24, "shallow"], [23.999, "hold"], [48, "deep"], [47.999, "shallow"], [0, "hold"], [-5, "hold"]] as [number, string][]) {
+    check("setback", `classify ${hours} hours`, cls, classifyGap(hours * 3_600_000, { minGapHours: 24, shallowGapHours: 48 }))
+  }
+  check("setback", "classify: no next booking", "deep", classifyGap(null, { minGapHours: 24, shallowGapHours: 48 }))
+  check("setback", "no next booking: deep, ends at check-out", "deep, 01-18T17:00", (() => { const p = plan([["2026-01-16", "2026-01-18"]], "11:00:00", DURING); return `${p.gap}, ${ends(p)}` })())
+  check("setback", "back-to-back (same day): kept up to the warm-up", "hold, 01-18T18:58", (() => { const p = plan([["2026-01-16", "2026-01-18"], ["2026-01-18", "2026-01-20"]], "11:00:00", DURING); return `${p.gap}, ${ends(p).split(" ")[0]}` })())
+  check("setback", "in the gap: the gap we are in counts, not the next one", "shallow", plan([["2026-01-10", "2026-01-15"], ["2026-01-16", "2026-01-18"], ["2026-01-18", "2026-01-20"]], "11:00:00", { now: Date.parse("2026-01-15T20:00:00Z") }).gap)
+  check("setback", "check-out buffer does not change the gap", "shallow", plan([["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]], "13:00:00", { ...DURING, bufferMinutes: 120 }).gap)
+  check("setback", "cold weather does not change the gap", "shallow, 01-19T17:00", (() => {
+    const p = plan([["2026-01-16", "2026-01-18"], ["2026-01-19", "2026-01-21"]], "13:00:00", { now: Date.parse("2026-01-19T14:00:00Z"), near: { withinMs: 12 * 3_600_000, minutes: 300, longestMinutes: 300 } })
+    return `${p.gap}, ${new Date(p.wanted[0].start).toISOString().slice(5, 16)}`
+  })())
+
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-18", "2026-01-20", "B")
+    const x = await reconcileAt(w, T0)
+    check("setback", "back-to-back stays: occupied through the gap", "create,create, 2026-01-16T19:00>2026-01-18T18:58 2026-01-18T19:00>2026-01-20T17:00", `${x.acts}, ${onDevice(w)}`)
+    check("setback", "back-to-back stays: hourly to the end, no writes", "none", await hourly(w, T0, 24 * 7))
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B")   // 26 h
+    await reconcileAt(w, T0)
+    check("setback", "presets written: occupied, deep, shallow", "68/74 58/80 62/78, vacant", `${pairOf(w, "occupied")} ${pairOf(w, "vacant")} ${pairOf(w, "vacant_shallow")}, ${w.provider.fallbackOf(D)}`)
+    // A starts 2026-01-16T19:00 (25 h after T0), B starts 2026-01-19T19:00 (97 h).
+    check("setback", "26 h gap: fallback shallow during A, deep again during B, nothing else", "25h:setFallback 97h:setFallback", await hourly(w, T0, 24 * 8))
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T00:00:00Z")
+    check("setback", "26 h gap: shallow while A is in house", "vacant_shallow", w.provider.fallbackOf(D))
+    w.db.rows("bookings")[0].departure = "2026-01-17"   // early check-out: now 50 h
+    await reconcileAt(w, "2026-01-17T18:00:00Z")
+    check("setback", "early check-out makes it 50 h: deep, device on it", "vacant, vacant", `${w.provider.fallbackOf(D)}, ${await presetNow(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-21", "2026-01-23", "B")   // 74 h
+    await reconcileAt(w, T0)
+    check("setback", "74 h gap: deep, no fallback writes", "none", await hourly(w, T0, 24 * 9))
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T00:00:00Z")
+    w.provider.setDevice(D, { active_climate_preset_key: "vacant" })
+    await reconcileAt(w, "2026-01-18T18:00:00Z")   // open-ended, set back deep
+    addBooking(w, "2026-01-19", "2026-01-21", "B")
+    const x = await reconcileAt(w, "2026-01-18T19:00:00Z")
+    check("setback", "booking shortens an open gap to 26 h: shallow at once", "setFallback,setPreset,ensurePresets,createSchedule, vacant_shallow", `${x.ops}, ${await presetNow(w)}`)
+    check("setback", "…and then idle", "none", (await reconcileAt(w, "2026-01-18T19:05:00Z")).ops)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T00:00:00Z")
+    w.provider.setDevice(D, { active_climate_preset_key: "Home" })   // somebody chose something else
+    await reconcileAt(w, "2026-01-18T18:00:00Z"); addBooking(w, "2026-01-19", "2026-01-21", "B")
+    const x = await reconcileAt(w, "2026-01-18T19:00:00Z")
+    check("setback", "a preset chosen by hand is not overridden", "setFallback,ensurePresets,createSchedule, Home", `${x.ops}, ${await presetNow(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T00:00:00Z"); await reconcileAt(w, "2026-01-18T18:00:00Z")
+    addBooking(w, "2026-01-18", "2026-01-20", "B")   // same-day booking after the unit was set back
+    const x = await reconcileAt(w, "2026-01-18T18:05:00Z")
+    check("setback", "late booking after set back: normal warm-up, not reheated early", "ensurePresets,createSchedule, 2026-01-16T19:00>2026-01-18T17:00 2026-01-18T19:00>2026-01-20T17:00", `${x.ops}, ${onDevice(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); const b = addBooking(w, "2026-01-18", "2026-01-20", "B")
+    await reconcileAt(w, T0)
+    b.status = "cancelled"
+    const x = await reconcileAt(w, T0)
+    check("setback", "next stay cancelled: kept gap given back", "2026-01-16T19:00>2026-01-18T17:00", `${onDevice(w)}${x.r.errors.length ? " errors" : ""}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); const b = addBooking(w, "2026-01-18", "2026-01-20", "B")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-17T00:00:00Z"); w.provider.setDevice(D, { active_climate_preset_key: "occupied" })
+    b.status = "cancelled"
+    const x = await reconcileAt(w, "2026-01-18T18:00:00Z")   // inside the kept gap
+    check("setback", "next stay cancelled inside the kept gap: ended, deep setback", "end_now,", `${x.acts.split(",").filter(a => a === "end_now").join()},`)
+    check("setback", "…device on the deep preset", "vacant", await presetNow(w))
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-27", "2026-01-29", "A"); addBooking(w, "2026-01-29", "2026-01-31", "B")   // B is past the 14 days
+    const x = await reconcileAt(w, T0)
+    check("setback", "a stay past the planning horizon counts for the gap only", "create, 2026-01-27T19:00>2026-01-29T18:58", `${x.acts}, ${onDevice(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B"); await reconcileAt(w, T0)
+    const orig = w.provider.setFallback.bind(w.provider); let n = 0
+    w.provider.setFallback = async () => { n++; throw new Error("no") }
+    for (let m = 0; m < 50; m += 10) await reconcileAt(w, at("2026-01-17T00:00:00Z", m))
+    check("setback", "fallback refused: one try, schedules untouched", "1, 2026-01-16T19:00>2026-01-18T17:00 2026-01-19T19:00>2026-01-21T17:00", `${n}, ${onDevice(w)}`)
+    w.provider.setFallback = orig; await reconcileAt(w, at("2026-01-17T00:00:00Z", 60))
+    check("setback", "fallback refused: works at the retry", "vacant_shallow", w.provider.fallbackOf(D))
+  }
+  {
+    const w = policyWorld({ dry_run: true }); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B")
+    for (let h = 0; h < 60; h += 10) await reconcileAt(w, at(T0, h * 60))
+    const total = w.db.rows("thermostat_schedules").length
+    check("setback", "dry run: nothing sent, nothing recorded as applied", "0 writes, 2 rows, 0 applied", `${w.provider.writes.length} writes, ${total} rows, ${w.db.rows("thermostat_events").filter(e => e.action === "presets_applied").length} applied`)
+  }
+
+  // ── 3: warm-up ──
+  const defaults = setbackFrom({})
+  for (const [f, min] of [[60, 180], [25.1, 180], [25, 240], [15, 240], [5, 240], [4.9, 300], [-20, 300], [null, 180]] as [number | null, number][]) {
+    check("warm-up", `${f === null ? "unknown" : f + "F"} outside, saved 180`, min, warmupMinutes(180, f, defaults))
+  }
+  for (const [saved, f, min] of [[200, 40, 200], [200, 10, 240], [250, 10, 250], [360, -20, 360], [120, 40, 180], [120, null, 120], [0, null, 0]] as [number, number | null, number][]) {
+    check("warm-up", `saved ${saved}, ${f === null ? "unknown" : f + "F"}: never less than saved`, min, warmupMinutes(saved, f, defaults))
+  }
+  check("warm-up", "not a number is unknown", 180, warmupMinutes(180, NaN, defaults))
+  check("warm-up", "changed thresholds and minutes", "100 200 290", [31, 30, 9].map(f => warmupMinutes(60, f, setbackFrom({ warmup_cold_f: 30, warmup_very_cold_f: 10, warmup_mild_minutes: 100, warmup_cold_minutes: 200, warmup_very_cold_minutes: 290 }))).join(" "))
+  const run = async (w: World, when: string, f: number | null) => { (w as any).outdoorF = f; return reconcileAt(w, when) }
+  for (const [f, start] of [[40, "19:00"], [25, "18:00"], [4, "17:00"], [null, "19:00"]] as [number | null, string][]) {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-20", "A")
+    const x = await run(w, "2026-01-16T14:00:00Z", f)
+    check("warm-up", `new schedule, ${f === null ? "unknown" : f + "F"} outside`, `create 2026-01-16T${start}>2026-01-20T17:00`, `${x.acts} ${onDevice(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-20", "A"); (w as any).outdoorCalls = 0
+    await run(w, T0, -20)   // 28 hours before check-in
+    check("warm-up", "check-in far away: saved warm-up, weather not asked", "2026-01-16T19:00>2026-01-20T17:00, 0 calls", `${onDevice(w)}, ${(w as any).outdoorCalls} calls`)
+    const seen: string[] = []
+    for (const [t, f] of [["12:00", 40], ["12:15", 24], ["12:30", 40], ["12:45", 24], ["13:00", null], ["13:15", 3], ["13:30", 60], ["13:45", 10]] as [string, number | null][]) {
+      const x = await run(w, `2026-01-16T${t}:00Z`, f); seen.push(x.ops === "none" ? "-" : onDevice(w).slice(11, 16))
+    }
+    check("warm-up", "changing weather: only ever longer, at most two moves", "- 18:00 - - - 17:00 - -", seen.join(" "))
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-20", "A"); await run(w, T0, null)
+    await run(w, "2026-01-16T12:00:00Z", 3)
+    check("warm-up", "after it started: hourly with changing weather, no writes", "none", await (async () => {
+      const out: string[] = []
+      for (let h = 18; h < 40; h++) { const x = await run(w, at("2026-01-16T00:00:00Z", h * 60), h % 2 ? 60 : -10); if (x.ops !== "none") out.push(`${h}:${x.ops}`) }
+      return out.join() || "none"
+    })())
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-14", "2026-01-16", "A"); addBooking(w, "2026-01-16", "2026-01-18", "B")
+    await run(w, "2026-01-14T10:00:00Z", null)
+    const x = await run(w, "2026-01-16T10:00:00Z", 3)
+    check("warm-up", "very cold same-day turnover: earlier one makes room", "update_end,move 2026-01-14T19:00>2026-01-16T16:58 2026-01-16T17:00>2026-01-18T17:00 0 errors", `${x.acts} ${onDevice(w)} ${x.r.errors.length} errors`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-20", "A")
+    const [r] = await reconcileAll(false, { admin: w.admin, provider: w.provider, now: new Date("2026-01-16T14:00:00Z"), sleep: async () => {}, outdoor: async () => { throw new Error("weather down") } })
+    check("warm-up", "weather lookup fails: saved warm-up, no error", "2026-01-16T19:00>2026-01-20T17:00, 0 errors", `${onDevice(w)}, ${r.errors.length} errors`)
+  }
+
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-22", "2026-01-24", "B"); await run(w, T0, null)
+    await run(w, "2026-01-16T14:00:00Z", 3)
+    check("warm-up", "cold now: only the close check-in moves, not the one next week", "2026-01-16T17:00>2026-01-18T17:00 2026-01-22T19:00>2026-01-24T17:00", onDevice(w))
+  }
+  {
+    const w = policyWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20", "A"); addBooking(w, "2026-01-21", "2026-01-23", "B"); await reconcileAt(w, T0)
+    await reconcileAt(w, "2026-01-17T00:00:00Z"); b.departure = "2026-01-19"
+    const x = await reconcileAt(w, "2026-01-19T18:00:00Z")   // 11:00 check-out just passed, 50 h to B: deep; make it 26 h
+    b.departure = "2026-01-20"
+    check("setback", "early check-out, deep gap: confirmed on the deep preset", "0 errors, vacant", `${x.r.errors.length} errors, ${await presetNow(w)}`)
+  }
+  {
+    const w = policyWorld(); const b = addBooking(w, "2026-01-16", "2026-01-20", "A"); addBooking(w, "2026-01-20", "2026-01-23", "B"); await reconcileAt(w, T0)
+    await reconcileAt(w, "2026-01-17T00:00:00Z"); b.departure = "2026-01-19"   // 26 h before B's warm-up
+    const x = await reconcileAt(w, "2026-01-19T18:00:00Z")
+    check("setback", "early check-out, shallow gap: ended and confirmed on the shallow preset", "end_now, 0 errors, vacant_shallow", `${x.acts}, ${x.r.errors.length} errors, ${await presetNow(w)}`)
+  }
+  {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B")
+    await reconcileAt(w, T0); await reconcileAt(w, "2026-01-18T20:00:00Z")
+    const read = w.provider.getState.bind(w.provider); let n = 0
+    w.provider.getState = async (id: string) => { n++; return read(id) }
+    for (let m = 5; m < 60; m += 15) await reconcileAt(w, at("2026-01-18T20:00:00Z", m))
+    check("setback", "in a shallow gap, nothing changed: the device is not even read", 0, n)
+  }
+
+  // ── 4: cooling cap, and both pairs inside every limit ──
+  const full = { canHeat: true, canCool: true, canAuto: true, currentMode: "heat", heatRange: { min: 50, max: 90 }, coolRange: { min: 50, max: 95 }, minGapF: 0 }
+  const input = { occupied_heat: 68, occupied_cool: 74, vacant_heat: 58, vacant_cool: 82, freeze_floor: 55, limits: LIMITS, min_gap_f: 3, shallow_heat: 62, shallow_cool: 78, vacant_cool_cap: 80 }
+  const build = (caps: object = {}, inp: object = {}) => {
+    try { const b = buildDevicePresets({ ...full, ...caps } as DeviceCapabilities, { ...input, ...inp } as any); return b.presets.map(p => `${p.heat ?? "-"}/${p.cool ?? "-"}`).join(" ") }
+    catch (e) { return e instanceof DeviceRefusedError ? `refused ${e.code}` : "error" }
+  }
+  check("cool cap", "default: 82 becomes 80", "68/74 58/80 62/78", build())
+  check("cool cap", "79.9 and 80 untouched, 80.1 capped", "58/79.9 58/80 58/80", [79.9, 80, 80.1].map(c => build({}, { vacant_cool: c }).split(" ")[1]).join(" "))
+  check("cool cap", "cap 77 applies to shallow too", "68/74 58/77 62/77", build({}, { vacant_cool_cap: 77 }))
+  check("cool cap", "occupied cool is not capped", "68/85 58/80 62/78", build({}, { occupied_cool: 85 }))
+  check("cool cap", "never above what the device allows", "68/74 58/79 62/78", build({ coolRange: { min: 50, max: 79 } }))
+  check("cool cap", "never under the cool limit", "68/74 58/68 62/68", build({}, { vacant_cool_cap: 60 }))
+  check("cool cap", "gap would break the cap: heat gives way", "68/78 70/80 70/80", build({}, { vacant_heat: 72, min_gap_f: 10 }))
+  check("cool cap", "heat gives way down to the freeze floor", "55/80 55/80", build({}, { min_gap_f: 25, occupied_heat: 60 }).split(" ").slice(1).join(" "))
+  check("cool cap", "no room above the freeze floor: refused", "refused cool_cap", build({ coolRange: { min: 50, max: 110 } }, { min_gap_f: 26 }))
+  check("cool cap", "cool-only unit", "-/74 -/80 -/78", build({ canHeat: false, canAuto: false, heatRange: null }))
+  check("cool cap", "no auto, set to heat", "68/- 58/- 62/-", build({ canAuto: false }))
+  check("shallow", "freeze floor 63 applies", "63/80 63/78", build({}, { freeze_floor: 63 }).split(" ").slice(1).join(" "))
+  check("shallow", "heat limit 61 applies", "58/80 61/78", build({}, { limits: { heatMaxF: 61, coolMinF: 68 } }).split(" ").slice(1).join(" "))
+  check("shallow", "cool limit 79 applies", "58/80 62/79", build({}, { limits: { heatMaxF: 72, coolMinF: 79 } }).split(" ").slice(1).join(" "))
+  check("shallow", "minimum gap applies", "62/77", build({}, { shallow_cool: 70, min_gap_f: 15 }).split(" ")[2])
+  check("shallow", "never deeper than the property's own vacant setpoints", "65/76 65/76", build({}, { vacant_heat: 65, vacant_cool: 76 }).split(" ").slice(1).join(" "))
+  check("shallow", "shallow 40 raised to the floor", "55/78", build({}, { vacant_heat: 40, shallow_heat: 40 }).split(" ")[2])
+  check("shallow", "device that cannot hold 78 is refused", "refused cool_range", build({ coolRange: { min: 50, max: 73 } }, { occupied_cool: 74 }))
+
+  // ── Settings ──
+  const changed = async (edit: (w: World) => void, when = "2026-01-15T18:05:00Z") => {
+    const w = policyWorld(); addBooking(w, "2026-01-16", "2026-01-18", "A"); addBooking(w, "2026-01-19", "2026-01-21", "B")
+    await reconcileAt(w, T0); edit(w)
+    const x = await reconcileAt(w, when), y = await reconcileAt(w, at(when, 5))
+    return { w, text: `${x.acts}/${x.ops}, then ${y.acts}/${y.ops}` }
+  }
+  check("settings", "nothing changed", "none/none, then none/none", (await changed(() => {})).text)
+  for (const [key, value, preset, pair] of [["setback_shallow_heat_f", 63, "vacant_shallow", "63/78"], ["setback_shallow_cool_f", 77, "vacant_shallow", "62/77"], ["vacant_cool_cap_f", 79, "vacant", "58/79"]] as [string, number, string, string][]) {
+    const c = await changed(w => setting(w, key, value))
+    check("settings", `${key} ${value}: presets once, no schedule touched`, `none/ensurePresets, then none/none, ${pair}`, `${c.text}, ${pairOf(c.w, preset)}`)
+  }
+  {
+    const c = await changed(w => { w.db.rows("thermostat_settings")[0].vacant_heat = 57 })
+    check("settings", "deep setpoints of the property: presets once", "none/ensurePresets, then none/none, 57/80", `${c.text}, ${pairOf(c.w, "vacant")}`)
+  }
+  {
+    const c = await changed(w => setting(w, "setback_min_gap_hours", 30))
+    check("settings", "minimum gap 30 h: the 26 h gap is kept, only stay 1's end changes", "update_end/updateSchedule, then none/none, 2026-01-16T19:00>2026-01-19T18:58 2026-01-19T19:00>2026-01-21T17:00", `${c.text}, ${onDevice(c.w)}`)
+  }
+  {
+    const c = await changed(w => setting(w, "setback_shallow_gap_hours", 25), "2026-01-17T00:00:00Z")
+    check("settings", "shallow limit 25 h: the 26 h gap is deep, nothing to send", "none/none, then none/none, vacant", `${c.text}, ${c.w.provider.fallbackOf(D)}`)
+  }
+  for (const key of ["warmup_cold_f", "warmup_very_cold_f", "warmup_mild_minutes", "warmup_cold_minutes", "warmup_very_cold_minutes"]) {
+    check("settings", `${key} while no check-in is close: nothing`, "none/none, then none/none", (await changed(w => setting(w, key, SETBACK_FIELDS[SETBACK_KEYS.find(k => SETBACK_FIELDS[k].setting === key)!].fallback + 1))).text)
+  }
+  {
+    const w = policyWorld(); setting(w, "setback_shallow_heat_f", 64)
+    check("settings", "device the app never set up, no bookings: nothing sent", "none", (await reconcileAt(w, T0)).ops)
+  }
+  check("settings", "defaults", "24 48 62 78 80 25 5 180 240 300", SETBACK_KEYS.map(k => defaults[k]).join(" "))
+  check("settings", "bad stored values are pulled into range", "168 55 24", (() => { const x = setbackFrom({ setback_shallow_gap_hours: 9999, setback_shallow_heat_f: 40, setback_min_gap_hours: "abc" }); return `${x.shallowGapHours} ${x.shallowHeatF} ${x.minGapHours}` })())
+  for (const [name, patch, ok] of [
+    ["defaults", {}, true], ["shallow limit under the minimum gap", { setback_shallow_gap_hours: 20 }, false], ["shallow heat over the heat limit", { setback_shallow_heat_f: 73 }, false],
+    ["shallow heat at the heat limit", { setback_shallow_heat_f: 72 }, true], ["shallow cool under the cool limit", { setback_shallow_cool_f: 67 }, false], ["cap under the cool limit", { vacant_cool_cap_f: 67 }, false],
+    ["shallow pair closer than the gap", { setback_shallow_heat_f: 70, setback_shallow_cool_f: 72 }, false], ["very cold warmer than cold", { warmup_very_cold_f: 30 }, false], ["shorter warm-up when colder", { warmup_cold_minutes: 170 }, false],
+  ] as [string, Record<string, number>, boolean][]) check("settings", `validate: ${name}`, ok ? "ok" : "rejected", validateSetback(patch) ? "rejected" : "ok")
+  for (const [key, value, ok] of [["setback_shallow_heat_f", "54", false], ["setback_shallow_heat_f", "55", true], ["vacant_cool_cap_f", "91", false], ["vacant_cool_cap_f", "90", true], ["setback_min_gap_hours", "-1", false], ["warmup_cold_minutes", "", false]] as [string, string, boolean][]) {
+    const r = await writeAppSettings(newWorld().admin, { [key]: value })
+    check("settings", `saving ${key}=${value || "empty"}`, ok ? "ok" : "rejected", r.error ? "rejected" : "ok")
+  }
+
+  // ── Alerts know which setback the device was given ──
+  for (const [name, fallback, expected] of [["shallow was applied", "vacant_shallow", "none"], ["deep was applied", "vacant", "warning"]] as [string, string, string][]) {
+    const w = policyWorld()
+    w.db.add("thermostat_events", { thermostat_id: "t1", property_id: "p1", action: "presets_applied", occurred_at: at(NOW.toISOString(), -600), response: { fallback } })
+    await feed(w, "t1", [{ ago: 30, heat: 62, cool: 78 }, { ago: 0, heat: 62, cool: 78 }])
+    await evaluate(w)
+    check("alerts", `62/78 on the device, ${name}`, expected, sev(w, "schedule_drift") === "none" ? "none" : "warning")
+  }
+}
+
 async function masterSwitch() {
   const run = async (stored: unknown, viaSave: boolean) => {
     const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1")
@@ -1469,6 +1765,7 @@ async function main() {
   await stayChanges()
   await matching()
   await capabilities()
+  await setbackPolicy()
   await masterSwitch()
   freezeFloor()
   await ingestion()

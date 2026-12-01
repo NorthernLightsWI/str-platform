@@ -1,8 +1,9 @@
 // Vendor-neutral thermostat adapter interface.
 // All reconcile and polling logic talks only to this — swap the implementation by changing the factory.
 
-import type { PresetClamp, PresetInput } from "./capabilities"
-import { clampSetpoints, type Limits } from "./limits"
+import { targetPairs, type PresetClamp, type PresetInput } from "./capabilities"
+import { FREEZE_FLOOR_F, toNum, type Limits } from "./limits"
+import type { VacantKey } from "./setback"
 
 export interface SeamDevice {
   seam_device_id: string
@@ -38,7 +39,7 @@ export interface CreateScheduleParams {
   limits            : Limits   // the preset's setpoints are checked against these before writing
 }
 
-export type EnsurePresetsParams = PresetInput & { device_id: string }
+export type EnsurePresetsParams = PresetInput & { device_id: string; fallback?: VacantKey }   // fallback: default "vacant"
 
 export type { PresetClamp }
 
@@ -78,6 +79,8 @@ export interface ThermostatProvider {
    */
   ensurePresets(params: EnsurePresetsParams): Promise<PresetClamp[]>
   setPreset(deviceId: string, presetKey: string, limits: Limits): Promise<void>
+  /** What the device falls back to when a schedule ends. The preset must exist. */
+  setFallback(deviceId: string, presetKey: VacantKey, limits: Limits): Promise<void>
   createSchedule(params: CreateScheduleParams): Promise<string>   // returns seam_schedule_id
   /** Read-only: every schedule on the device. */
   listSchedules(deviceId: string): Promise<DeviceSchedule[]>
@@ -92,18 +95,11 @@ export interface ThermostatProvider {
 
 /** Planned setpoints before device capabilities are known (dry runs). Device writes use buildDevicePresets. */
 export function clampPresets(p: Omit<EnsurePresetsParams, "device_id">) {
-  const opts     = { minGapF: p.min_gap_f, freezeFloorF: p.freeze_floor }
-  const occupied = clampSetpoints({ heat: p.occupied_heat, cool: p.occupied_cool }, p.limits, opts)
-  const vacant   = clampSetpoints({ heat: p.vacant_heat,   cool: p.vacant_cool   }, p.limits, opts)
-  const clamps: PresetClamp[] = [
-    ...occupied.clamps.map(c => ({ ...c, preset: "occupied" as const })),
-    ...vacant.clamps.map(c => ({ ...c, preset: "vacant" as const })),
-  ]
-  return {
-    occupied: { heat: occupied.heat, cool: occupied.cool },
-    vacant  : { heat: vacant.heat,   cool: vacant.cool },
-    clamps,
-  }
+  const floor  = Math.max(FREEZE_FLOOR_F, toNum(p.freeze_floor, FREEZE_FLOOR_F))
+  const pairs  = targetPairs(p, { minGapF: p.min_gap_f, floor })
+  const pick   = (key: string) => { const t = pairs.find(x => x.key === key); return t ? { heat: t.heat, cool: t.cool } : null }
+  const clamps: PresetClamp[] = pairs.flatMap(t => t.clamps.map(c => ({ ...c, preset: t.key })))
+  return { occupied: pick("occupied")!, vacant: pick("vacant")!, shallow: pick("vacant_shallow"), clamps }
 }
 
 /** Sequential poll built on getState; used by both providers. */

@@ -31,6 +31,7 @@ import {
 
 import type { ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
 import { LIMIT_FIELDS, LIMIT_KEYS, MIN_GAP_SETTING, type SettingsMap } from "@/lib/thermostat/limits"
+import { SETBACK_FIELDS } from "@/lib/thermostat/setback"
 import { isAutomationEnabled } from "@/lib/app-settings"
 import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
 
@@ -287,6 +288,7 @@ export default async function SettingsPage() {
   const alertSettingKeys = new Set([
     ...Object.values(LIMIT_FIELDS).map(f => f.setting),
     ...Object.values(THRESHOLD_FIELDS).map(f => f.setting),
+    ...Object.values(SETBACK_FIELDS).map(f => f.setting),
     MIN_GAP_SETTING, "alerts_notifications_enabled", "alerts_email",
     "alerts_quiet_hours_start", "alerts_quiet_hours_end", "thermostat_polling_enabled",
   ])

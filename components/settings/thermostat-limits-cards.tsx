@@ -15,6 +15,7 @@ import {
   type PropertyOverrides,
   type SettingsMap,
 } from "@/lib/thermostat/limits"
+import { LONG_WARMUP_MINUTES, SETBACK_FIELDS, setbackFrom, type SetbackSettings } from "@/lib/thermostat/setback"
 import { THRESHOLD_FIELDS, THRESHOLD_KEYS } from "@/lib/alerts/types"
 
 export type ClimatePropertyRow = { id: string; name: string; overrides: PropertyOverrides }
@@ -133,6 +134,59 @@ function OverrideForm({ property, defaults }: { property: ClimatePropertyRow; de
         <SaveButton pending={pending} result={result} onClick={() => start(async () => setResult(await saveClimateOverrides(property.id, values)))} />
       </div>
     </details>
+  )
+}
+
+// ── Setback and warm-up ──────────────────────────────────────────────────────
+
+const SETBACK_GROUPS: { title: string; keys: (keyof SetbackSettings)[] }[] = [
+  { title: "When and how far",  keys: ["minGapHours", "shallowGapHours", "shallowHeatF", "shallowCoolF", "coolCapF"] },
+  { title: "Warm-up by outdoor temperature", keys: ["coldF", "veryColdF", "mildMinutes", "coldMinutes", "veryColdMinutes"] },
+]
+
+export function SetbackCard({ settings }: { settings: SettingsMap }) {
+  const current = setbackFrom(settings)
+  const [values, setValues] = useState<Record<string, string>>(Object.fromEntries(
+    SETBACK_GROUPS.flatMap(g => g.keys).map(k => [SETBACK_FIELDS[k].setting, String(current[k])]),
+  ))
+  const [pending, start]    = useTransition()
+  const [result, setResult] = useState<{ ok?: boolean; error?: string } | null>(null)
+  return (
+    <div className="rounded-xl border border-border bg-card p-5 space-y-4">
+      <div>
+        <p className="text-sm font-semibold text-foreground">Setback and Warm-up</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Empty time runs from check-out to the next warm-up. Too short to set back: the occupied setpoints are kept.
+          Longer, but under the shallow limit: the shallow setpoints here. Anything longer, or no next booking: the deep
+          setpoints, which are each property&apos;s Vacant heat and Vacant cool above. All of them stay inside the freeze
+          floor, the installer limits and the minimum heat/cool gap.
+        </p>
+      </div>
+      {SETBACK_GROUPS.map(g => (
+        <div key={g.title} className="space-y-2">
+          <p className="text-sm font-medium text-foreground">{g.title}</p>
+          <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
+            {g.keys.map(k => {
+              const f = SETBACK_FIELDS[k]
+              return (
+                <Num key={k} id={f.setting} label={`${f.label} (${f.unit})`} min={f.min} max={f.max} value={values[f.setting]}
+                  onChange={v => setValues(s => ({ ...s, [f.setting]: v }))} />
+              )
+            })}
+          </div>
+        </div>
+      ))}
+      <p className="text-xs text-muted-foreground">
+        Never shorter than the property&apos;s own warm-up. If the outdoor temperature is unknown, the property&apos;s own warm-up is used.
+        It applies to check-ins in the next 12 hours or so, and only ever makes a warm-up longer.
+      </p>
+      <p role="note" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-600">
+        <strong>Keep warm-ups under {LONG_WARMUP_MINUTES / 60} hours unless needed.</strong> At about {LONG_WARMUP_MINUTES / 60} hours or more, a warm-up
+        can start before the previous guest&apos;s check-out on a same-day turnover. The earlier stay then gives up the end of its
+        schedule, and if creating the next one and restoring the first both fail, it can lose that part until the next run.
+      </p>
+      <SaveButton pending={pending} result={result} onClick={() => start(async () => setResult(await saveThermostatAlertSettings(values)))} />
+    </div>
   )
 }
 
