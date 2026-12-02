@@ -80,7 +80,8 @@ export default async function PropertyInfoPage() {
     (admin as any)
       .from("visible_recurring_maintenance_history")
       .select("id, recurring_id")
-      .order("created_at", { ascending: false })
+      // seq follows recording order and is unique, the same order undo uses (created_at can tie).
+      .order("seq", { ascending: false })
       .limit(2000),
 
     admin.from("app_settings").select("value").eq("key", GRACE_SETTING).maybeSingle(),

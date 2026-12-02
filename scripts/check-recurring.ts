@@ -18,6 +18,7 @@ import {
 const PGLITE = "0.3.14"
 const MIGS   = join(__dirname, "../supabase/migrations")
 const NEW    = "20261201000001_recurring_maintenance_reminders.sql"
+const SEQ    = "20261203000001_recurring_history_seq.sql"   // deterministic undo order
 
 const lines: { name: string; e: string; a: string; ok: boolean }[] = []
 function check(name: string, expected: unknown, actual: unknown) {
@@ -126,6 +127,19 @@ async function database() {
   check("nothing without a due date", 0, (await one("SELECT count(*)::int AS c FROM recurring_maintenance WHERE next_due_date IS NULL")).c)
   check("setting added", "14", JSON.stringify((await one("SELECT value FROM app_settings WHERE key = 'recurring_overdue_grace_days'")).value))
 
+  // ── History recorded before the seq migration: numbered in recording (created_at) order ──
+  const legacy = await add(P, "Legacy", 30, null, null)
+  for (const [on, at] of [["2026-03-03", "2026-03-01T00:00:00Z"], ["2026-01-01", "2026-01-01T00:00:00Z"], ["2026-02-02", "2026-02-01T00:00:00Z"]]) {
+    await db.query("INSERT INTO recurring_maintenance_history (recurring_id, property_id, item_name, completed_on, interval_days, previous_next_due_date, created_at) VALUES ($1, $2, 'Legacy', $3, 30, '2026-01-01', $4)", [legacy, P, on, at])
+  }
+  await apply(SEQ)
+  const legacySeq = async () => (await db.query("SELECT completed_on::text AS d FROM recurring_maintenance_history WHERE recurring_id = $1 ORDER BY seq", [legacy])).rows.map((r: any) => r.d).join()
+  check("seq: existing history numbered by created_at", "2026-01-01,2026-02-02,2026-03-03", await legacySeq())
+  await db.query("SELECT complete_recurring_item($1, '2025-12-01', 'Ann')", [legacy])
+  check("seq: a new completion comes after them, even with an older date", "2026-01-01,2026-02-02,2026-03-03,2025-12-01", await legacySeq())
+  check("seq: unique and not null", "4 4", Object.values(await one("SELECT count(seq)::int AS n, count(DISTINCT seq)::int AS d FROM recurring_maintenance_history WHERE recurring_id = $1", [legacy])).join(" "))
+  check("seq: the visible view shows it", 4, (await one("SELECT count(seq)::int AS c FROM visible_recurring_maintenance_history WHERE recurring_id = $1", [legacy])).c)
+
   // The code deployed today inserts without a due date; it must keep working.
   check("insert without a due date gets one", `-/-/${addDays(today, 60)}/60/-`, await row(await add(P, "Old code", 60, null, null)))
   check("insert with last done gets last + interval", "2026-06-01/-/2026-07-01/30/-", await row(await add(P, "Old code 2", 30, "2026-06-01", null)))
@@ -134,7 +148,7 @@ async function database() {
 
   // ── Completion and undo ──
   const complete = (id: string, on: string, by = "Ann", size: string | null = null) => db.query("SELECT complete_recurring_item($1, $2, $3, 'note', $4)", [id, on, by, size])
-  const history  = async (id: string) => (await db.query("SELECT id, completed_on::text AS d, completed_by AS b FROM recurring_maintenance_history WHERE recurring_id = $1 ORDER BY created_at DESC", [id])).rows as any[]
+  const history  = async (id: string) => (await db.query("SELECT id, completed_on::text AS d, completed_by AS b FROM recurring_maintenance_history WHERE recurring_id = $1 ORDER BY seq DESC", [id])).rows as any[]
   const undo     = async (id: string) => db.query("SELECT undo_recurring_completion($1, $2)", [id, (await history(id))[0].id])
 
   const A = await add(P, "Carpet cleaning", 180, null, "2026-09-01")
@@ -151,6 +165,8 @@ async function database() {
   check("nothing left to undo", true, (await fails("SELECT undo_recurring_completion($1, gen_random_uuid())", [A])).includes("most recent"))
 
   await complete(A, "2026-10-01"); await complete(A, "2026-07-01", "Bob")
+  // Same timestamp on purpose (a coarse clock does this by chance): the recording order must still decide.
+  await db.query("UPDATE recurring_maintenance_history SET created_at = '2026-10-01T12:00:00Z' WHERE recurring_id = $1", [A])
   check("older completion is recorded but does not move the dates back", "2026-10-01/Ann/2027-03-30/180/-, 2", `${await row(A)}, ${(await history(A)).length}`)
   const older = (await history(A))[1].id
   check("only the most recent can be undone", true, (await fails("SELECT undo_recurring_completion($1, $2)", [A, older])).includes("most recent"))
