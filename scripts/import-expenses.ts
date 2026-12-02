@@ -19,7 +19,7 @@ import { execSync } from "child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
-import { mapExpenseCsvRow, summarizeExpenses, type BuildingKind, type ExpenseCsvRow, type ExpenseRow } from "../lib/expenses"
+import { mapExpenseCsvRow, summarizeExpenses, type BuildingKind, type DateCorrection, type ExpenseCsvRow, type ExpenseRow } from "../lib/expenses"
 
 const ROOT      = join(__dirname, "..")
 const MIGRATION = "20261204000001_property_expenses.sql"
@@ -28,13 +28,22 @@ const FILE      = process.argv.find(a => a.startsWith("--file="))?.slice(7) ?? j
 const COLUMNS   = ["file_year", "property", "date", "vendor", "description", "amount", "final_category", "profit_group", "source_tab", "source_row", "flag"]
 
 // Same as the migration's seed; used only while the migration is not applied.
-export const PROPOSED_BUILDINGS: Record<string, { kind: BuildingKind; upper_split_pct: number | null }> = {
-  "312 Polonia"    : { kind: "single", upper_split_pct: null },
-  "2313 Jefferson" : { kind: "single", upper_split_pct: null },
-  "309 Morrison"   : { kind: "single", upper_split_pct: null },
-  "1509 Oneida"    : { kind: "duplex", upper_split_pct: 50 },
-  "841 Lawrence"   : { kind: "duplex", upper_split_pct: 50 },
+type BuildingInfo = { kind: BuildingKind; upper_split_pct: number | null; short_term_share_pct: number; shared_categories?: string[] }
+export const PROPOSED_BUILDINGS: Record<string, BuildingInfo> = {
+  "312 Polonia"    : { kind: "single", upper_split_pct: null, short_term_share_pct: 100 },
+  "2313 Jefferson" : { kind: "single", upper_split_pct: null, short_term_share_pct: 100 },
+  "309 Morrison"   : { kind: "single", upper_split_pct: null, short_term_share_pct: 25 },
+  "1509 Oneida"    : { kind: "duplex", upper_split_pct: 50,   short_term_share_pct: 100 },
+  "841 Lawrence"   : { kind: "duplex", upper_split_pct: 50,   short_term_share_pct: 100 },
 }
+
+// Reviewed year typos (approved 2026-12-02). Each matches one exact spreadsheet line; the original date is kept
+// in the stored row's flag note. These were the only rows whose date year differs from the spreadsheet year.
+export const DATE_CORRECTIONS: DateCorrection[] = [
+  { file_year: "2026", source_tab: "312 Polonia",  source_row: "27", amount: "303.25", from: "2025-05-13", to: "2026-05-13" },
+  { file_year: "2026", source_tab: "1509 Onieda",  source_row: "17", amount: "966.61", from: "2025-01-30", to: "2026-01-30" },
+  { file_year: "2026", source_tab: "841 Lawrence", source_row: "37", amount: "155",    from: "2029-04-28", to: "2026-04-28" },
+]
 
 // ── CSV (RFC 4180: quoted fields, doubled quotes, CRLF) ─────────────────────
 export function parseCsv(text: string): string[][] {
@@ -103,9 +112,8 @@ async function main() {
   const ref       = projectRef()
   const hasTables = readOnly(ref, "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('property_expenses', 'expense_buildings')")[0]?.n === 2
   if (APPLY && !hasTables) throw new Error(`Apply migration ${MIGRATION} before running with --apply`)
-  type BuildingInfo = { kind: BuildingKind; upper_split_pct: number | null }
   const buildings: Record<string, BuildingInfo> = hasTables
-    ? Object.fromEntries(readOnly(ref, "SELECT building, kind, upper_split_pct::float AS upper_split_pct FROM public.expense_buildings").map(b => [b.building, b]))
+    ? Object.fromEntries(readOnly(ref, "SELECT building, kind, upper_split_pct::float AS upper_split_pct, short_term_share_pct::float AS short_term_share_pct, shared_categories FROM public.expense_buildings").map(b => [b.building, b]))
     : PROPOSED_BUILDINGS
   if (!hasTables) console.log(`Note: migration ${MIGRATION} is not applied; using the proposed building mapping and treating every row as new.`)
   const existing = new Set<string>(hasTables ? readOnly(ref, "SELECT import_key FROM public.property_expenses WHERE import_key IS NOT NULL").map(r => r.import_key) : [])
@@ -113,10 +121,15 @@ async function main() {
   const kinds    = new Map(Object.entries(buildings).map(([k, v]) => [k, v.kind as BuildingKind]))
   const rows     : ExpenseRow[] = []
   const skipped  : { csv: ExpenseCsvRow; skip: string; reason: string }[] = []
+  const usedFixes = new Set<DateCorrection>()
   for (const r of csv) {
-    const m = mapExpenseCsvRow(r, kinds)
-    if ("row" in m) rows.push(m.row); else skipped.push({ csv: r, skip: m.skip, reason: m.reason })
+    const m = mapExpenseCsvRow(r, kinds, DATE_CORRECTIONS)
+    if ("row" in m) { rows.push(m.row); if (m.corrected) usedFixes.add(m.corrected) }
+    else skipped.push({ csv: r, skip: m.skip, reason: m.reason })
   }
+  const unusedFixes = DATE_CORRECTIONS.filter(c => !usedFixes.has(c))
+  if (unusedFixes.length) throw new Error(`Date corrections that match no CSV line (the CSV changed?): ${unusedFixes.map(c => `${c.source_tab} row ${c.source_row}`).join(", ")}`)
+  const oddYears = rows.filter(r => r.expense_date.slice(0, 4) !== String(r.source_year))
 
   const seen = new Set<string>(), dupes: ExpenseRow[] = []
   const unique = rows.filter(r => (seen.has(r.import_key) ? (dupes.push(r), false) : (seen.add(r.import_key), true)))
@@ -132,8 +145,13 @@ async function main() {
     const [b, y] = k.split("|")
     const s = summarizeExpenses(list, { building: b, ...buildings[b] }, `${y}-01-01`, `${y}-12-31`)
     const split = (g: typeof s.core) => s.kind === "duplex" ? ` (Upper ${usd(g.upper!)} / Lower ${usd(g.lower!)})` : ""
-    console.log(`  ${b.padEnd(15)} ${y}  rows ${String(list.length).padStart(3)}  core ${usd(s.core.total).padStart(10)}${split(s.core)}  additional ${usd(s.additional.total).padStart(9)}${split(s.additional)}`)
+    const st    = (g: typeof s.core) => s.shortTermLabel ? ` [${s.shortTermLabel} ${s.shortTermSharePct}%: ${usd(g.shortTerm)}]` : ""
+    console.log(`  ${b.padEnd(15)} ${y}  rows ${String(list.length).padStart(3)}  core ${usd(s.core.total).padStart(10)}${split(s.core)}${st(s.core)}  additional ${usd(s.additional.total).padStart(9)}${split(s.additional)}${st(s.additional)}`)
   }
+
+  console.log(`\nDate corrections applied (${usedFixes.size}):`)
+  for (const r of rows.filter(x => x.flag?.startsWith("Date corrected"))) console.log(`  ${line(r)} | ${r.flag}`)
+  if (oddYears.length) { console.log(`\nStill a date year different from the spreadsheet year (${oddYears.length}):`); for (const r of oddYears) console.log(`  ${line(r)}`) }
 
   console.log(`\nSkipped (${skipped.length}):`)
   for (const s of skipped) console.log(`  [${s.skip}] ${line(s.csv)} | ${s.reason}`)

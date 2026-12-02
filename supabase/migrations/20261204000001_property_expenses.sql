@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS expense_buildings (
   lower_property_id UUID        REFERENCES properties(id) ON DELETE SET NULL,
   -- Duplex only: Upper's share of costs that are not marked for one unit. Lower gets the rest.
   upper_split_pct   NUMERIC(5,2) CHECK (upper_split_pct BETWEEN 0 AND 100),
+  -- The short-term rental's share of the building's shared costs (Morrison: 1 short-term unit of 4).
+  -- Applies only to core costs in shared_categories; every other cost counts 100% against the short-term unit.
+  short_term_share_pct NUMERIC(5,2) NOT NULL DEFAULT 100 CHECK (short_term_share_pct BETWEEN 0 AND 100),
+  shared_categories    TEXT[]       NOT NULL DEFAULT ARRAY['Utilities', 'Snow', 'Lawn'],
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT expense_buildings_split_only_duplex CHECK (
     (kind = 'duplex' AND upper_split_pct IS NOT NULL AND whole_property_id IS NULL)
@@ -28,21 +32,25 @@ CREATE TABLE IF NOT EXISTS expense_buildings (
 );
 
 COMMENT ON COLUMN expense_buildings.upper_split_pct IS 'Duplex only: percent of shared (whole-building) costs allocated to Upper; Lower gets 100 minus this';
+COMMENT ON COLUMN expense_buildings.short_term_share_pct IS 'Percent of core costs in shared_categories counted against the short-term rental (the rest belongs to long-term units). Other costs count 100%.';
+COMMENT ON COLUMN expense_buildings.shared_categories IS 'Core categories the building shares with long-term units, counted at short_term_share_pct';
 
 -- The mapping, by listing name (ids differ between databases). A missing listing leaves the id empty.
-INSERT INTO expense_buildings (building, kind, whole_property_id, upper_property_id, lower_property_id, upper_split_pct)
+-- A group's main listing stands for the group: Morrison Weekly includes its Monthly child, and so on.
+INSERT INTO expense_buildings (building, kind, whole_property_id, upper_property_id, lower_property_id, upper_split_pct, short_term_share_pct)
 SELECT b.building, b.kind,
   (SELECT id FROM properties WHERE internal_name = b.whole LIMIT 1),
   (SELECT id FROM properties WHERE internal_name = b.upper LIMIT 1),
   (SELECT id FROM properties WHERE internal_name = b.lower LIMIT 1),
-  b.split
+  b.split, b.share
 FROM (VALUES
-  ('312 Polonia',    'single', '312 Polonia',                    NULL,                  NULL,                  NULL::numeric),
-  ('2313 Jefferson', 'single', '2313 Jefferson',                 NULL,                  NULL,                  NULL),
-  ('309 Morrison',   'single', '309 Morrison (Unit 1) - Weekly', NULL,                  NULL,                  NULL),
-  ('1509 Oneida',    'duplex', NULL,                             '1509 Oneida (Upper)', '1509 Oneida (Lower)', 50),
-  ('841 Lawrence',   'duplex', NULL,                             '843 Lawrence (Upper)', '841 Lawrence (Lower)', 50)
-) AS b(building, kind, whole, upper, lower, split)
+  ('312 Polonia',    'single', '312 Polonia',                    NULL,                   NULL,                   NULL::numeric, 100::numeric),
+  ('2313 Jefferson', 'single', '2313 Jefferson',                 NULL,                   NULL,                   NULL,          100),
+  -- 3 long-term units' costs are booked through the short-term unit
+  ('309 Morrison',   'single', '309 Morrison (Unit 1) - Weekly', NULL,                   NULL,                   NULL,          25),
+  ('1509 Oneida',    'duplex', NULL,                             '1509 Oneida (Upper)',  '1509 Oneida (Lower)',  50,            100),
+  ('841 Lawrence',   'duplex', NULL,                             '843 Lawrence (Upper)', '841 Lawrence (Lower)', 50,            100)
+) AS b(building, kind, whole, upper, lower, split, share)
 ON CONFLICT (building) DO NOTHING;
 
 -- ── Expenses ──────────────────────────────────────────────
@@ -61,7 +69,7 @@ CREATE TABLE IF NOT EXISTS property_expenses (
   source_year   INTEGER,
   source_tab    TEXT,
   source_row    INTEGER,
-  flag          TEXT,
+  flag          TEXT,         -- a note, e.g. a corrected date with the original kept here
   -- sha256 of source year | tab | row | date | amount | description: re-running an import never duplicates
   import_key    TEXT          UNIQUE,
   created_at    TIMESTAMPTZ   NOT NULL DEFAULT now()

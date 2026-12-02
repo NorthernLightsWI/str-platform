@@ -9,8 +9,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { pathToFileURL } from "url"
-import { allocateCents, detectUnitScope, importKey, mapExpenseCsvRow, summarizeExpenses, type BuildingKind, type ExpenseCsvRow, type ExpenseRow } from "../lib/expenses"
-import { parseCsv, readExpenseCsv } from "./import-expenses"
+import { allocateCents, detectUnitScope, importKey, mapExpenseCsvRow, shortTermCents, summarizeExpenses, type BuildingKind, type DateCorrection, type ExpenseCsvRow, type ExpenseRow } from "../lib/expenses"
+import { DATE_CORRECTIONS, parseCsv, PROPOSED_BUILDINGS, readExpenseCsv } from "./import-expenses"
 
 const PGLITE = "0.3.14"
 const MIGS   = join(__dirname, "../supabase/migrations")
@@ -66,6 +66,53 @@ function splitMath() {
 
   const single = summarizeExpenses([r(100), r(20, "whole", "Snow", "additional")], { building: "312 Polonia", kind: "single" }, "a", "b")
   check("single unit: no Upper/Lower, no split", "100 20 undefined undefined null", `${single.core.total} ${single.additional.total} ${single.core.upper} ${single.core.byCategory[0].upper} ${single.upperSplitPct}`)
+}
+
+// ── Short-term share (Morrison: 1 short-term unit of 4) ─────────────────────
+function shortTermShare() {
+  const MORRISON = { building: "309 Morrison", kind: "single" as const, short_term_share_pct: 25 }
+  const rows = [r(400, "whole", "Utilities"), r(80, "whole", "Snow"), r(60, "whole", "Lawn"), r(150, "whole", "Cleaning"), r(55.55, "whole", "Internet"),
+    r(1000, "whole", "Repairs & Maintenance", "additional"), r(200, "whole", "Utilities", "additional")]
+  const s   = summarizeExpenses(rows, MORRISON, "2025-01-01", "2025-12-31")
+  const cat = (n: string) => s.core.byCategory.find(c => c.category === n)!
+  check("Morrison: Utilities, Snow, Lawn at 25%", "400 100 | 80 20 | 60 15", ["Utilities", "Snow", "Lawn"].map(n => `${cat(n).total} ${cat(n).shortTerm}`).join(" | "))
+  check("Morrison: Cleaning and Internet at 100%", "150 150 | 55.55 55.55", ["Cleaning", "Internet"].map(n => `${cat(n).total} ${cat(n).shortTerm}`).join(" | "))
+  check("Morrison: the whole additional group at 100%, even utilities", "1200 1200", `${s.additional.total} ${s.additional.shortTerm}`)
+  check("Morrison: full building total and short-term total both returned", "745.55 340.55", `${s.core.total} ${s.core.shortTerm}`)
+  check("Morrison: labelled short-term share, 25%", "short-term share 25", `${s.shortTermLabel} ${s.shortTermSharePct}`)
+  check("Morrison: short-term + long-term = building, per category", true, s.core.byCategory.every(c => c.shortTerm <= c.total)
+    && s.core.byCategory.reduce((t, c) => t + Math.round(c.shortTerm * 100), 0) === Math.round(s.core.shortTerm * 100)
+    && s.core.byCategory.reduce((t, c) => t + Math.round(c.total * 100), 0) === Math.round(s.core.total * 100))
+  check("Morrison: an odd cent rounds per row", 25, shortTermCents(101, { category: "Utilities", profit_group: "core" }, 25))
+  check("categories match case-insensitively; others at 100%", "25 100 100", [shortTermCents(100, { category: "utilities ", profit_group: "core" }, 25),
+    shortTermCents(100, { category: "Repairs & Maintenance", profit_group: "core" }, 25), shortTermCents(100, { category: "Snow", profit_group: "additional" }, 25)].join(" "))
+  check("custom shared categories", "100 25", [shortTermCents(100, { category: "Utilities", profit_group: "core" }, 25, ["Snow"]), shortTermCents(100, { category: "Snow", profit_group: "core" }, 25, ["Snow"])].join(" "))
+  check("invalid share is refused", true, (() => { try { summarizeExpenses([], { ...MORRISON, short_term_share_pct: 101 }, "a", "b"); return false } catch { return true } })())
+
+  // Other buildings: share 100, nothing changes (duplex 50/50 unaffected)
+  const d = summarizeExpenses([r(100), r(431.64, "upper"), r(30, "whole", "Snow", "additional")], ONEIDA(50), "a", "b")
+  check("duplex 50/50 unaffected: shortTerm = total, split as before, no label", "531.64 531.64 481.64 50 30 30 100 null",
+    `${d.core.total} ${d.core.shortTerm} ${d.core.upper} ${d.core.lower} ${d.additional.total} ${d.additional.shortTerm} ${d.shortTermSharePct} ${d.shortTermLabel}`)
+  const p = summarizeExpenses([r(100), r(50, "whole", "Snow")], { building: "312 Polonia", kind: "single" }, "a", "b")
+  check("single at the default 100%: shortTerm = total", "150 150 null", `${p.core.total} ${p.core.shortTerm} ${p.shortTermLabel}`)
+  check("proposed mapping: Morrison 25, the rest 100", "312 Polonia 100, 2313 Jefferson 100, 309 Morrison 25, 1509 Oneida 100, 841 Lawrence 100",
+    Object.entries(PROPOSED_BUILDINGS).map(([b, v]) => `${b} ${v.short_term_share_pct}`).join(", "))
+}
+
+// ── Date corrections ────────────────────────────────────────────────────────
+function dateCorrections() {
+  const FIX: DateCorrection[] = [{ file_year: "2026", source_tab: "841 Lawrence", source_row: "37", amount: "155", from: "2029-04-28", to: "2026-04-28" }]
+  const bad = csv({ file_year: "2026", property: "841 Lawrence", source_tab: "841 Lawrence", source_row: "37", date: "2029-04-28", amount: "155", description: "Clean",
+    final_category: "Cleaning", flag: "date year differs from file year (2029) - check" })
+  const m = mapExpenseCsvRow(bad, KINDS, FIX)
+  check("flagged row with a reviewed correction is imported with the fixed date", "2026-04-28 2026 155 Cleaning 841 Lawrence", "row" in m ? `${m.row.expense_date} ${m.row.source_year} ${m.row.amount} ${m.row.category} ${m.row.building}` : "skipped")
+  check("original date kept in the note", true, "row" in m && /from 2029-04-28 to 2026-04-28/.test(m.row.flag ?? ""))
+  check("import key comes from the original line (stable)", true, "row" in m && m.row.import_key === importKey(bad))
+  check("without the correction it is still skipped", "flagged", (x => "skip" in x ? x.skip : "kept")(mapExpenseCsvRow(bad, KINDS)))
+  check("a correction never matches another line (row, amount or date differ)", "flagged flagged flagged",
+    [{ source_row: "38" }, { amount: "156" }, { date: "2029-04-29" }].map(o => (x => "skip" in x ? x.skip : "kept")(mapExpenseCsvRow({ ...bad, ...o }, KINDS, FIX))).join(" "))
+  check("the three approved corrections", "312 Polonia 27 2025-05-13>2026-05-13 303.25 | 1509 Onieda 17 2025-01-30>2026-01-30 966.61 | 841 Lawrence 37 2029-04-28>2026-04-28 155",
+    DATE_CORRECTIONS.map(c => `${c.source_tab} ${c.source_row} ${c.from}>${c.to} ${c.amount}`).join(" | "))
 }
 
 function importRules() {
@@ -149,6 +196,10 @@ async function database() {
   check("split must be 0-100", true, /check/i.test(await fails("UPDATE expense_buildings SET upper_split_pct = 101 WHERE building = '1509 Oneida'")))
   check("split only on duplexes", true, /check/i.test(await fails("UPDATE expense_buildings SET upper_split_pct = 60 WHERE building = '312 Polonia'")))
   check("admin can change a duplex split", "ok", await fails("UPDATE expense_buildings SET upper_split_pct = 60 WHERE building = '1509 Oneida'"))
+  check("short-term share seeded: Morrison 25, others 100", "1509 Oneida 100.00, 2313 Jefferson 100.00, 309 Morrison 25.00, 312 Polonia 100.00, 841 Lawrence 100.00",
+    (await db.query("SELECT building || ' ' || short_term_share_pct AS t FROM expense_buildings ORDER BY 1")).rows.map((x: any) => x.t).join(", "))
+  check("shared categories default", "{Utilities,Snow,Lawn}", (await one("SELECT shared_categories::text AS c FROM expense_buildings WHERE building = '309 Morrison'")).c)
+  check("short-term share must be 0-100", true, /check/i.test(await fails("UPDATE expense_buildings SET short_term_share_pct = -1 WHERE building = '309 Morrison'")))
 
   // Idempotent inserts by import_key (what --apply sends)
   const rowsFor = (n: number) => Array.from({ length: n }, (_, i) => mapped({ source_row: String(i + 1), amount: String(10 + i) })!)
@@ -200,7 +251,9 @@ async function database() {
 
 async function main() {
   splitMath()
+  shortTermShare()
   importRules()
+  dateCorrections()
   await database()
   const w = Math.max(...lines.map(l => l.name.length))
   for (const l of lines) console.log(`${l.ok ? "PASS" : "FAIL"} | ${l.name.padEnd(w)} | expected ${l.e} | got ${l.a}`)
