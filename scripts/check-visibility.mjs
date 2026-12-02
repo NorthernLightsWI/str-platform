@@ -43,6 +43,7 @@ const PROPERTY_SCOPED_TABLES = [
   "thermostat_events",
   "thermostat_readings",
   "alerts",
+  "property_expenses",
 ]
 
 // Regex: .from("table") or .from('table') — catches both quote styles

@@ -41,3 +41,6 @@ supabase/.temp/
 # claude code (local)
 .claude/settings.local.json
 .claude/worktrees/
+
+# private data imports (never committed)
+imports/
