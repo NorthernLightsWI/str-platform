@@ -29,6 +29,7 @@ import {
   Calendar,
   Activity,
   GitPullRequest,
+  GitCompareArrows,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { logout } from "@/app/actions/auth"
@@ -44,6 +45,8 @@ const ADMIN_ITEMS: NavItem[] = [
   { label: "Overview",          href: "/overview",          icon: LayoutDashboard },
   { label: "Properties",        href: "/properties",        icon: Building2       },
   { label: "Analytics",         href: "/analytics",         icon: BarChart3       },
+  // Financial data: admin-only (this list is shown to admins only; the page checks the role again).
+  { label: "Compare",           href: "/compare",           icon: GitCompareArrows },
   { label: "Benchmarks",        href: "/benchmarks",        icon: TrendingUp      },
   { label: "Change Tracker",    href: "/changes",           icon: Activity        },
   { label: "Proposals",         href: "/proposals",         icon: GitPullRequest  },

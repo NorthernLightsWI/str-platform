@@ -1,0 +1,61 @@
+import { redirect } from "next/navigation"
+import { createClient }      from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
+import { canViewFinancials, type CompareBooking, type CompareProperty } from "@/lib/compare"
+import { loadExpenseData } from "@/lib/expenses"
+import { todayLocal } from "@/lib/local-date"
+import { CompareClient } from "@/components/compare/compare-client"
+
+// Financial data: admins only. Checked here on the server (the nav link is also admin-only), and the
+// expenses are read with the signed-in user's own session, so their admin-only RLS applies as well.
+export default async function ComparePage() {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) redirect("/login")
+  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).maybeSingle()
+  if (!canViewFinancials(profile?.role)) redirect("/overview")
+
+  const admin = createAdminClient() as any
+
+  // visible_* views: hidden listings (and their bookings) never reach this page. Inactive ones are kept for history.
+  const bookings: CompareBooking[] = []
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await admin
+      .from("visible_bookings")
+      .select("property_id, arrival, departure, status, booking_type, is_block, total_amount, tax_total, host_fees, kept_revenue")
+      .in("status", ["confirmed", "cancelled"])
+      .order("arrival").order("id")
+      .range(offset, offset + 999)
+    if (error) throw new Error(`Could not read bookings: ${error.message}`)
+    bookings.push(...(data ?? []).map((b: any) => ({
+      ...b,
+      total_amount : b.total_amount == null ? null : Number(b.total_amount),
+      tax_total    : b.tax_total    == null ? null : Number(b.tax_total),
+      host_fees    : b.host_fees    == null ? null : Number(b.host_fees),
+      kept_revenue : b.kept_revenue == null ? null : Number(b.kept_revenue),
+    })))
+    if (!data || data.length < 1000) break
+  }
+
+  const { data: propData, error: pe } = await admin
+    .from("visible_properties")
+    .select("id, internal_name, external_name, parent_property_id, is_active")
+  if (pe) throw new Error(`Could not read properties: ${pe.message}`)
+  const properties: CompareProperty[] = (propData ?? []).map((p: any) => ({
+    id: p.id, name: p.internal_name || p.external_name, parent_property_id: p.parent_property_id, is_active: p.is_active,
+  }))
+
+  const { buildings, rows: expenses } = await loadExpenseData(supabase)
+
+  return (
+    <div className="p-6 space-y-5 max-w-[1400px]">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">Compare</h1>
+        <p className="mt-0.5 text-sm text-muted-foreground">
+          Revenue, occupancy, costs and profit, year over year or month over the same month last year.
+        </p>
+      </div>
+      <CompareClient bookings={bookings} properties={properties} buildings={buildings} expenses={expenses} today={todayLocal()} />
+    </div>
+  )
+}

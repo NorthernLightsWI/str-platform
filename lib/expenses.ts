@@ -4,9 +4,9 @@
 
 import { createHash } from "crypto"
 
-export type ProfitGroup  = "core" | "additional"
-export type UnitScope    = "whole" | "upper" | "lower"
-export type BuildingKind = "single" | "duplex"
+import { summarizeExpenses, type BuildingKind, type ExpenseBuilding, type ExpenseSummary, type ProfitGroup, type SummaryInputRow, type UnitScope } from "./expense-totals"
+
+export * from "./expense-totals"
 
 // ── Import rules ────────────────────────────────────────────────────────────
 
@@ -114,127 +114,55 @@ export function mapExpenseCsvRow(r: ExpenseCsvRow, buildingKinds: Map<string, Bu
   }
 }
 
-// ── Split and totals ────────────────────────────────────────────────────────
-
-const toCents   = (n: number | string) => Math.round(Number(n) * 100)
-const fromCents = (c: number) => c / 100
-
-// One expense, in cents: unit rows go entirely to their unit; shared rows are split, with Lower taking
-// the remainder so the two halves always add back to the amount exactly.
-export function allocateCents(amountCents: number, scope: UnitScope, upperSplitPct: number): { upper: number; lower: number } {
-  if (scope === "upper") return { upper: amountCents, lower: 0 }
-  if (scope === "lower") return { upper: 0, lower: amountCents }
-  const upper = Math.round(amountCents * upperSplitPct / 100)
-  return { upper, lower: amountCents - upper }
-}
-
-// ── Short-term share ────────────────────────────────────────────────────────
-// Some buildings have long-term units whose costs are booked through the short-term unit (Morrison: 1 of 4).
-// Core costs in the building's shared categories (default Utilities, Snow, Lawn) count at the short-term share;
-// everything else (Cleaning, Internet, other core costs, and the whole 'additional' group) counts 100%.
-export const DEFAULT_SHARED_CATEGORIES = ["Utilities", "Snow", "Lawn"]
-export const SHORT_TERM_SHARE_LABEL    = "short-term share"
-
-export function shortTermCents(
-  amountCents: number,
-  row: { category: string; profit_group: ProfitGroup },
-  sharePct: number,
-  sharedCategories: string[] = DEFAULT_SHARED_CATEGORIES,
-): number {
-  if (row.profit_group !== "core") return amountCents
-  const shared = sharedCategories.some(c => c.trim().toLowerCase() === row.category.trim().toLowerCase())
-  return shared ? Math.round(amountCents * sharePct / 100) : amountCents
-}
-
-// total = the whole building, as booked. shortTerm = what counts against the short-term rental(s).
-// upper/lower (duplex only) split the short-term amount and always add back to it.
-export type CategoryTotal = { category: string; total: number; shortTerm: number; upper?: number; lower?: number }
-export type GroupTotals   = { total: number; shortTerm: number; upper?: number; lower?: number; byCategory: CategoryTotal[] }
-export type ExpenseSummary = {
-  building          : string
-  kind              : BuildingKind
-  from              : string
-  to                : string
-  upperSplitPct     : number | null   // duplex only
-  shortTermSharePct : number          // 100 = the building is all short-term
-  shortTermLabel    : string | null   // "short-term share" when shortTerm can differ from total
-  sharedCategories  : string[]
-  rows              : number
-  core              : GroupTotals     // counts in profit
-  additional        : GroupTotals     // shown, never in profit
-}
-
-export type SummaryInputRow = Pick<ExpenseRow, "amount" | "category" | "profit_group" | "unit_scope"> | {
-  amount: number | string; category: string; profit_group: ProfitGroup; unit_scope: UnitScope
-}
-
-export type ExpenseBuilding = {
-  building              : string
-  kind                  : BuildingKind
-  upper_split_pct?      : number | string | null
-  short_term_share_pct? : number | string | null
-  shared_categories?    : string[] | null
-}
-
-export function summarizeExpenses(rows: SummaryInputRow[], building: ExpenseBuilding, from: string, to: string): ExpenseSummary {
-  const duplex = building.kind === "duplex"
-  const pct    = duplex ? Number(building.upper_split_pct ?? 50) : null
-  const share  = Number(building.short_term_share_pct ?? 100)
-  const shared = building.shared_categories ?? DEFAULT_SHARED_CATEGORIES
-  if (pct !== null && !(pct >= 0 && pct <= 100)) throw new Error(`Invalid Upper split ${building.upper_split_pct} for ${building.building}`)
-  if (!(share >= 0 && share <= 100))             throw new Error(`Invalid short-term share ${building.short_term_share_pct} for ${building.building}`)
-
-  type Sums = { total: number; shortTerm: number; upper: number; lower: number }
-  type Acc  = Sums & { cats: Map<string, Sums> }
-  const zero = (): Sums => ({ total: 0, shortTerm: 0, upper: 0, lower: 0 })
-  const acc: Record<ProfitGroup, Acc> = { core: { ...zero(), cats: new Map() }, additional: { ...zero(), cats: new Map() } }
-  for (const r of rows) {
-    const g = acc[r.profit_group]
-    if (!g) throw new Error(`Unknown profit group ${r.profit_group}`)
-    const cents = toCents(r.amount)
-    const st    = shortTermCents(cents, r, share, shared)
-    const cat   = g.cats.get(r.category) ?? zero()
-    for (const s of [cat, g]) {
-      s.total += cents; s.shortTerm += st
-      if (duplex) { const a = allocateCents(st, r.unit_scope, pct!); s.upper += a.upper; s.lower += a.lower }
-    }
-    g.cats.set(r.category, cat)
-  }
-
-  const units = (s: Sums) => (duplex ? { upper: fromCents(s.upper), lower: fromCents(s.lower) } : {})
-  const out = (g: Acc): GroupTotals => ({
-    total: fromCents(g.total), shortTerm: fromCents(g.shortTerm), ...units(g),
-    byCategory: [...g.cats.entries()].sort(([a], [b]) => a.localeCompare(b))
-      .map(([category, c]) => ({ category, total: fromCents(c.total), shortTerm: fromCents(c.shortTerm), ...units(c) })),
-  })
-  return {
-    building: building.building, kind: building.kind, from, to, upperSplitPct: pct,
-    shortTermSharePct: share, shortTermLabel: share < 100 ? SHORT_TERM_SHARE_LABEL : null, sharedCategories: shared,
-    rows: rows.length, core: out(acc.core), additional: out(acc.additional),
-  }
-}
-
 // ── Read-only helper ────────────────────────────────────────────────────────
 
 // Core and additional totals by category for one building and an inclusive date range (YYYY-MM-DD):
 // the full building total, the short-term-allocated total (labelled "short-term share" when it can differ),
 // and for duplexes the short-term amount split by the Upper percentage. Reads only; admin clients only.
 export async function getExpenseSummary(supabase: any, building: string, from: string, to: string): Promise<ExpenseSummary> {
-  const { data: b, error: be } = await supabase
-    .from("expense_buildings").select("building, kind, upper_split_pct, short_term_share_pct, shared_categories").eq("building", building).maybeSingle()
-  if (be) throw new Error(`Could not read building ${building}: ${be.message}`)
+  const { buildings, rows } = await loadExpenseData(supabase, { building, from, to })
+  const b = buildings.find(x => x.building === building)
   if (!b) throw new Error(`Unknown building ${building} (or not an admin)`)
+  return summarizeExpenses(rows, b, from, to)
+}
 
-  const rows: SummaryInputRow[] = []
+// The rows and building settings getExpenseSummary uses, for pages that summarize many periods at once
+// (they then call summarizeExpenses per period, the same function as above). Only the fields the totals need;
+// no vendor or description. Admin-only by RLS: any other user gets empty lists.
+export type ExpenseBuildingInfo = ExpenseBuilding & {
+  whole_property_id : string | null
+  upper_property_id : string | null
+  lower_property_id : string | null
+}
+export type ExpenseDataRow = SummaryInputRow & { building: string; expense_date: string; source_year: number | null }
+
+export async function loadExpenseData(
+  supabase: any,
+  filter: { building?: string; from?: string; to?: string } = {},
+): Promise<{ buildings: ExpenseBuildingInfo[]; rows: ExpenseDataRow[] }> {
+  let bq = supabase.from("expense_buildings")
+    .select("building, kind, upper_split_pct, short_term_share_pct, shared_categories, whole_property_id, upper_property_id, lower_property_id")
+  if (filter.building) bq = bq.eq("building", filter.building)
+  const { data: buildings, error: be } = await bq
+  if (be) throw new Error(`Could not read expense buildings: ${be.message}`)
+
+  const rows: ExpenseDataRow[] = []
   for (let offset = 0; ; offset += 1000) {
-    const { data, error } = await supabase
-      .from("visible_property_expenses")
-      .select("amount, category, profit_group, unit_scope")
-      .eq("building", building).gte("expense_date", from).lte("expense_date", to)
-      .order("id").range(offset, offset + 999)
-    if (error) throw new Error(`Could not read expenses for ${building}: ${error.message}`)
-    rows.push(...(data ?? []))
+    let q = supabase.from("visible_property_expenses").select("building, expense_date, source_year, amount, category, profit_group, unit_scope")
+    if (filter.building) q = q.eq("building", filter.building)
+    if (filter.from)     q = q.gte("expense_date", filter.from)
+    if (filter.to)       q = q.lte("expense_date", filter.to)
+    const { data, error } = await q.order("id").range(offset, offset + 999)
+    if (error) throw new Error(`Could not read expenses: ${error.message}`)
+    rows.push(...(data ?? []).map((r: any) => ({ ...r, amount: Number(r.amount) })))
     if (!data || data.length < 1000) break
   }
-  return summarizeExpenses(rows, b, from, to)
+  return {
+    buildings: (buildings ?? []).map((b: any) => ({
+      ...b,
+      upper_split_pct      : b.upper_split_pct == null ? null : Number(b.upper_split_pct),
+      short_term_share_pct : Number(b.short_term_share_pct ?? 100),
+    })),
+    rows,
+  }
 }
