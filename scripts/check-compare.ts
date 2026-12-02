@@ -10,7 +10,7 @@ import { readFileSync } from "fs"
 import { join } from "path"
 import {
   buildUnits, canViewFinancials, change, comparePeriods, countsAsKept, countsAsRevenue, expensesInPeriod, exTaxRevenue, monthPeriods,
-  nightsInPeriod, portfolioMetrics, portfolioProfit, unitMetrics, unitProfit,
+  monthsOfPeriod, nightsInPeriod, periodCaption, portfolioMetrics, portfolioProfit, unitMetrics, unitProfit,
   type CompareBooking, type CompareProperty, type ExpenseInputRow, type Period, type UnitBuilding,
 } from "../lib/compare"
 
@@ -99,6 +99,13 @@ function periods() {
     .map(f => { try { f(); return false } catch { return true } }).join(" "))
   check("month series stops at today", "2026-11-30 2026-12-02 12", (s => `${s[10]!.end} ${s[11]!.end} ${s.length}`)(monthPeriods(2026, "2026-12-02")))
   check("month series: future months have no data", "null", String(monthPeriods(2026, "2026-06-15")[7]))
+  check("months of a cut period stop at its end (Dec 2025 to Dec 2)", "2025-12-01..2025-12-02 true 2025-11-30 false",
+    (ms => `${ms[11]!.start}..${ms[11]!.end} ${ms[11]!.cut} ${ms[10]!.end} ${ms[10]!.cut}`)(monthsOfPeriod(y.previous)))
+  check("months after a period's end have no data", "null", String(monthsOfPeriod(m.current)[5]))
+  check("caption: year to date", "Year to date: Jan 1 to Dec 2, 2026 compared with Jan 1 to Dec 2, 2025", periodCaption(y))
+  check("caption: full years", "Full year 2025 compared with full year 2024", periodCaption(full))
+  check("caption: month", "April 2026 compared with April 2025", periodCaption(comparePeriods("month", { year: 2026, month: 4 }, "2026-05-14")))
+  check("caption: month to date", "Month to date: May 1 to May 14, 2026 compared with May 1 to May 14, 2025", periodCaption(m))
 
   // Partial period with bookings: a stay running past the cut-off only counts nights up to it
   const units = buildUnits(PROPS, BUILDINGS, [bk()])

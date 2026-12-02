@@ -335,3 +335,42 @@ export function monthPeriods(year: number, today: string): (Period | null)[] {
     return { start, end: full < today ? full : today, year, month: i + 1, cut: false }
   })
 }
+
+// The twelve months of a compared period's year, each clipped to that period's end, so the months of a
+// year-to-date comparison add up to the table (Dec 2025 stops at Dec 2 when 2026 is compared to Dec 2).
+// Months after the period's end are null (no data).
+export function monthsOfPeriod(period: Period): (Period | null)[] {
+  return Array.from({ length: 12 }, (_, i) => {
+    const start = `${period.year}-${pad(i + 1)}-01`
+    if (start > period.end) return null
+    const full = `${period.year}-${pad(i + 1)}-${pad(lastDay(period.year, i + 1))}`
+    return { start, end: full < period.end ? full : period.end, year: period.year, month: i + 1, cut: full > period.end }
+  })
+}
+
+// Month by month for one unit and one compared period. Expenses go by expense date here.
+export function unitMonthly(
+  unit: CompareUnit, bookings: CompareBooking[], expenses: ExpenseInputRow[], building: ExpenseBuilding | null, period: Period,
+): (UnitMetrics | null)[] {
+  return monthsOfPeriod(period).map(p => (p ? unitMetrics(unit, bookings, expenses, building, p, "month") : null))
+}
+
+// ── Captions ────────────────────────────────────────────────────────────────
+
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+// The compared periods in plain words, e.g. "Year to date: Jan 1 to Dec 2, 2026 compared with Jan 1 to Dec 2, 2025".
+export function periodCaption(c: Comparison): string {
+  const span = (p: Period) => `${md(p.start)} to ${md(p.end)}, ${p.year}`
+  if (c.mode === "year") {
+    return c.partial
+      ? `Year to date: ${span(c.current)} compared with ${span(c.previous)}`
+      : `Full year ${c.current.year} compared with full year ${c.previous.year}`
+  }
+  const m = MONTH_NAMES[(c.current.month ?? 1) - 1]
+  return c.partial
+    ? `Month to date: ${span(c.current)} compared with ${span(c.previous)}`
+    : `${m} ${c.current.year} compared with ${m} ${c.previous.year}`
+}
+
+export const CELL_EXPLANATION = "Each cell shows this period, the earlier period below it in gray, and the change."

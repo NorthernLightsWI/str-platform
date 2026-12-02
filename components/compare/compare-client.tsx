@@ -1,12 +1,13 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { ArrowLeft, ChevronRight } from "lucide-react"
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { cn } from "@/lib/utils"
 import {
-  buildUnits, change, comparePeriods, monthPeriods, portfolioMetrics, portfolioProfit, unitMetrics, unitProfit,
+  buildUnits, CELL_EXPLANATION, change, comparePeriods, periodCaption, portfolioMetrics, portfolioProfit, unitMetrics, unitMonthly, unitProfit,
   type CompareBooking, type CompareMode, type CompareProperty, type CompareUnit, type ExpenseInputRow, type MetricKey,
-  type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
+  type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
 } from "@/lib/compare"
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -49,7 +50,7 @@ function Toggle<T extends string>({ value, options, onChange }: { value: T; opti
   return (
     <div className="flex items-center gap-1 rounded-xl bg-muted p-1 w-fit">
       {options.map(o => (
-        <button key={o.value} onClick={() => onChange(o.value)}
+        <button key={o.value} type="button" onClick={() => onChange(o.value)}
           className={cn("rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
             value === o.value ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}>
           {o.label}
@@ -71,9 +72,9 @@ function Select({ label, value, options, onChange }: { label: string; value: num
   )
 }
 
-function Card({ title, subtitle, children, className }: { title: string; subtitle?: React.ReactNode; children: React.ReactNode; className?: string }) {
+function Card({ title, subtitle, children, className, testId }: { title: React.ReactNode; subtitle?: React.ReactNode; children: React.ReactNode; className?: string; testId?: string }) {
   return (
-    <div className={cn("rounded-xl border border-border bg-card p-5", className)}>
+    <div className={cn("rounded-xl border border-border bg-card p-5", className)} data-testid={testId}>
       <div className="mb-3">
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
         {subtitle && <div className="mt-0.5 text-xs text-muted-foreground">{subtitle}</div>}
@@ -104,7 +105,7 @@ function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, p
             const a = valueOf(cur, r.key, curProfit, hasMapping), b = valueOf(prev, r.key, prevProfit, hasMapping)
             const c = change(a, b, r.key)
             return (
-              <tr key={r.key} className={cn("border-b border-border/50 last:border-0", r.key === "profit" && "font-semibold",
+              <tr key={r.key} data-metric={r.key} className={cn("border-b border-border/50 last:border-0", r.key === "profit" && "font-semibold",
                 (r.key === "additionalExpenses" || r.key === "keptRevenue") && "text-muted-foreground")}>
                 <td className="py-2 pr-4">{r.label}</td>
                 <td className="py-2 px-3 text-right tabular-nums">{a == null ? <NoData /> : r.fmt(a)}</td>
@@ -139,9 +140,11 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
   const [month, setMonth]             = useState(thisMonth)
   const [subtractFees, setSubtractFees] = useState(false)
   const [selected, setSelected]       = useState<string | null>(null)
+  const topRef = useRef<HTMLDivElement>(null)
 
   const safeMonth = year === thisYear ? Math.min(month, thisMonth) : month
   const cmp = useMemo(() => comparePeriods(mode, { year, compareYear, month: safeMonth }, today), [mode, year, compareYear, safeMonth, today])
+  const caption = periodCaption(cmp)
 
   const units = useMemo(() => buildUnits(properties, buildings, bookings), [properties, buildings, bookings])
   const buildingOf = useMemo(() => new Map(buildings.map(b => [b.building, b])), [buildings])
@@ -158,9 +161,12 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
 
   const pCur  = portfolioMetrics(rows.map(r => r.cur))
   const pPrev = portfolioMetrics(rows.map(r => r.prev))
-  const label = (p: typeof cmp.current) => mode === "year" ? String(p.year) : `${MONTHS[(p.month ?? 1) - 1]} ${p.year}`
+  const label = (p: Period) => mode === "year" ? String(p.year) : `${MONTHS[(p.month ?? 1) - 1]} ${p.year}`
   const noTax = [pCur.bookingsWithoutTax, pPrev.bookingsWithoutTax]
   const detail = rows.find(r => r.unit.id === selected) ?? null
+
+  // Opening or closing a unit brings the top of the comparison into view (the detail replaces the tables).
+  useEffect(() => { if (selected) topRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }) }, [selected])
 
   const notes = (r: UnitRow) => {
     const n: string[] = []
@@ -173,8 +179,10 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
     return n
   }
 
+  const open = (id: string) => setSelected(id)
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" ref={topRef}>
       {/* Controls */}
       <div className="flex flex-wrap items-center gap-3">
         <Toggle value={mode} onChange={setMode}
@@ -197,8 +205,9 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
         </label>
       </div>
 
-      <div className="text-xs text-muted-foreground space-y-0.5">
-        <p><span className="font-medium text-foreground">{label(cmp.current)} vs {label(cmp.previous)}</span> · {cmp.label}{cmp.partial && " (the current period is not finished)"}</p>
+      {/* What is being compared, in plain words, right under the selectors */}
+      <div className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground space-y-1" data-testid="period-caption">
+        <p className="text-sm font-medium text-foreground">{caption}</p>
         <p>
           Revenue excludes tax and is counted by night stayed. {cmp.expenseBasis}. Profit = revenue − core expenses
           {subtractFees ? " − channel fees" : ""}; additional expenses and kept revenue are never in profit.
@@ -208,85 +217,112 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
         )}
       </div>
 
-      {/* Portfolio */}
-      <Card title="Portfolio" subtitle={`${rows.length} units`}>
-        <MetricTable cur={pCur} prev={pPrev} curProfit={portfolioProfit(pCur, subtractFees)} prevProfit={portfolioProfit(pPrev, subtractFees)}
-          hasMapping curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} />
-      </Card>
+      {detail ? (
+        <>
+          <button type="button" onClick={() => setSelected(null)} data-testid="back-to-units"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted transition-colors">
+            <ArrowLeft className="size-4" /> Back to all units
+          </button>
+          <UnitDetail row={detail} bookings={bookings} expenses={expenses} periods={[cmp.current, cmp.previous]} caption={caption}
+            curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} subtractFees={subtractFees} notes={notes(detail)} />
+        </>
+      ) : (
+        <>
+          {/* Portfolio */}
+          <Card title="Portfolio" subtitle={<>{caption} · {rows.length} units</>} testId="portfolio">
+            <MetricTable cur={pCur} prev={pPrev} curProfit={portfolioProfit(pCur, subtractFees)} prevProfit={portfolioProfit(pPrev, subtractFees)}
+              hasMapping curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} />
+          </Card>
 
-      {/* Per unit */}
-      <Card title="By unit" subtitle="Each cell: this period, the earlier period below it, and the change. Click a unit for its month-by-month detail.">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-border text-xs text-muted-foreground">
-                <th className="py-2 pr-4 text-left font-medium">Unit</th>
-                {ROWS.map(r => <th key={r.key} className="py-2 px-3 text-right font-medium whitespace-nowrap">{r.label.replace(" (ex tax)", "").replace(" (cancelled)", "")}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map(r => {
-                const hasMap = !!r.building
-                const cp = unitProfit(r.cur, hasMap, subtractFees), pp = unitProfit(r.prev, hasMap, subtractFees)
-                return (
-                  <tr key={r.unit.id} className={cn("border-b border-border/50 last:border-0 align-top", selected === r.unit.id && "bg-muted/40")}>
-                    <td className="py-2 pr-4">
-                      <button onClick={() => setSelected(selected === r.unit.id ? null : r.unit.id)} className="text-left font-medium text-foreground hover:underline">
-                        {r.unit.name}
-                      </button>
-                      {!r.unit.active && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">inactive</span>}
-                      {notes(r).map(n => <div key={n} className="text-[11px] text-muted-foreground">{n}</div>)}
-                    </td>
-                    {ROWS.map(m => {
-                      const a = valueOf(r.cur, m.key, cp, hasMap), b = valueOf(r.prev, m.key, pp, hasMap)
-                      const c = change(a, b, m.key)
-                      return (
-                        <td key={m.key} className="py-2 px-3 text-right tabular-nums whitespace-nowrap">
-                          <div>{a == null ? <NoData /> : m.fmt(a)}</div>
-                          <div className="text-xs text-muted-foreground">{b == null ? <NoData /> : m.fmt(b)}</div>
-                          <div className={cn("text-xs", TONE[c.tone])}>
-                            {c.diff == null ? "—" : `${m.diffFmt(c.diff)}${c.pct == null ? "" : ` (${c.pct > 0 ? "+" : ""}${c.pct.toFixed(0)}%)`}`}
-                          </div>
-                        </td>
-                      )
-                    })}
+          {/* Per unit */}
+          <Card title="By unit" testId="by-unit" subtitle={<>
+            <span className="block">{caption}</span>
+            <span className="block">{CELL_EXPLANATION} Click a unit (or press Enter on it) for its month-by-month detail.</span>
+          </>}>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-border text-xs text-muted-foreground">
+                    <th className="py-2 pr-4 text-left font-medium">Unit</th>
+                    {ROWS.map(r => <th key={r.key} className="py-2 px-3 text-right font-medium whitespace-nowrap">{r.label.replace(" (ex tax)", "").replace(" (cancelled)", "")}</th>)}
                   </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
-      </Card>
-
-      {detail && <UnitDetail row={detail} bookings={bookings} expenses={expenses} today={today} mode={mode}
-        years={[cmp.current.year, cmp.previous.year]} curLabel={label(cmp.current)} prevLabel={label(cmp.previous)}
-        subtractFees={subtractFees} notes={notes(detail)} onClose={() => setSelected(null)} />}
+                </thead>
+                <tbody>
+                  {rows.map(r => {
+                    const hasMap = !!r.building
+                    const cp = unitProfit(r.cur, hasMap, subtractFees), pp = unitProfit(r.prev, hasMap, subtractFees)
+                    return (
+                      <tr key={r.unit.id} data-unit={r.unit.name}
+                        role="button" tabIndex={0} aria-label={`Show month-by-month details for ${r.unit.name}`}
+                        onClick={() => open(r.unit.id)}
+                        onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(r.unit.id) } }}
+                        className="group border-b border-border/50 last:border-0 align-top cursor-pointer transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+                        <td className="py-2 pr-4">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-foreground group-hover:underline">{r.unit.name}</span>
+                            {!r.unit.active && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">inactive</span>}
+                          </div>
+                          {notes(r).map(n => <div key={n} className="text-[11px] text-muted-foreground">{n}</div>)}
+                          <div className="mt-0.5 inline-flex items-center text-[11px] font-medium text-primary">Details <ChevronRight className="size-3" /></div>
+                        </td>
+                        {ROWS.map(m => {
+                          const a = valueOf(r.cur, m.key, cp, hasMap), b = valueOf(r.prev, m.key, pp, hasMap)
+                          const c = change(a, b, m.key)
+                          return (
+                            <td key={m.key} className="py-2 px-3 text-right tabular-nums whitespace-nowrap">
+                              <div>{a == null ? <NoData /> : m.fmt(a)}</div>
+                              <div className="text-xs text-muted-foreground">{b == null ? <NoData /> : m.fmt(b)}</div>
+                              <div className={cn("text-xs", TONE[c.tone])}>
+                                {c.diff == null ? "—" : `${m.diffFmt(c.diff)}${c.pct == null ? "" : ` (${c.pct > 0 ? "+" : ""}${c.pct.toFixed(0)}%)`}`}
+                              </div>
+                            </td>
+                          )
+                        })}
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </>
+      )}
     </div>
   )
 }
 
-type ChartMetric = "revenue" | "coreExpenses" | "profit"
+type ChartMetric = "revenue" | "nights" | "coreExpenses" | "profit"
+const CHART_METRICS: { value: ChartMetric; label: string }[] = [
+  { value: "revenue", label: "Revenue" }, { value: "nights", label: "Nights" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Profit" },
+]
 
-function UnitDetail({ row, bookings, expenses, today, mode, years, curLabel, prevLabel, subtractFees, notes, onClose }: {
-  row: UnitRow; bookings: CompareBooking[]; expenses: ExpenseInputRow[]; today: string; mode: CompareMode; years: [number, number]
-  curLabel: string; prevLabel: string; subtractFees: boolean; notes: string[]; onClose: () => void
+function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes }: {
+  row: UnitRow; bookings: CompareBooking[]; expenses: ExpenseInputRow[]; periods: [Period, Period]; caption: string
+  curLabel: string; prevLabel: string; subtractFees: boolean; notes: string[]
 }) {
   const [metric, setMetric] = useState<ChartMetric>("revenue")
   const hasMap = !!row.building
-  const [yA, yB] = years
+  const [pA, pB] = periods
+  const yearView = pA.month == null
+  // Bars and columns are named by year (month view labels would repeat the month name).
+  const kA = String(pA.year), kB = pB.year === pA.year ? `${pB.year} ` : String(pB.year)
 
-  // Month by month for both years, expenses by expense date. Months after today have no data.
-  const series = useMemo(() => {
-    const per = (y: number) => monthPeriods(y, today).map(p => p ? unitMetrics(row.unit, bookings, expenses, row.building, p, "month") : null)
-    const a = per(yA), b = per(yB)
-    const pick = (m: UnitMetrics | null) => {
-      if (!m) return null
-      if (metric === "revenue")      return m.hasBookings ? m.revenue : null
-      if (metric === "coreExpenses") return hasMap && m.hasExpenses ? m.coreExpenses : null
-      return unitProfit(m, hasMap, subtractFees)
-    }
-    return MONTHS.map((name, i) => ({ month: name, [String(yA)]: pick(a[i]), [String(yB)]: pick(b[i]) }))
-  }, [row, bookings, expenses, today, yA, yB, metric, hasMap, subtractFees])
+  // Month by month for both compared periods, each clipped to its period, expenses by expense date.
+  const monthly = useMemo(() => ({
+    a: unitMonthly(row.unit, bookings, expenses, row.building, pA),
+    b: unitMonthly(row.unit, bookings, expenses, row.building, pB),
+  }), [row, bookings, expenses, pA, pB])
+
+  const pick = (m: UnitMetrics | null): number | null => {
+    if (!m) return null
+    if (metric === "revenue")      return m.hasBookings ? m.revenue : null
+    if (metric === "nights")       return m.hasBookings ? m.nights : null
+    if (metric === "coreExpenses") return hasMap && m.hasExpenses ? m.coreExpenses : null
+    return unitProfit(m, hasMap, subtractFees)
+  }
+  const series = MONTHS.map((name, i) => ({ month: name, [kA]: pick(monthly.a[i]), [kB]: pick(monthly.b[i]) }))
+  const total = (k: string) => { const v = series.map(s => s[k] as number | null).filter((x): x is number => x != null); return v.length ? v.reduce((t, x) => t + x, 0) : null }
+  const fmt = (v: number | null) => (v == null ? <NoData /> : metric === "nights" ? num(v) : usd(v))
 
   const cats = useMemo(() => {
     const names = [...new Set([...row.cur.coreByCategory, ...row.prev.coreByCategory].map(c => c.category))].sort()
@@ -298,17 +334,15 @@ function UnitDetail({ row, bookings, expenses, today, mode, years, curLabel, pre
   }, [row])
 
   return (
-    <Card title={row.unit.name} subtitle={<>
-      {!row.unit.active && "Inactive · "}{notes.join(" · ")}
-      <button onClick={onClose} className="ml-3 text-xs underline">close</button>
-    </>}>
+    <Card testId="unit-detail" title={<>{row.unit.name}{!row.unit.active && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">inactive</span>}</>}
+      subtitle={<>{caption}{notes.length > 0 && <> · {notes.join(" · ")}</>}</>}>
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div>
           <MetricTable cur={row.cur} prev={row.prev} curProfit={unitProfit(row.cur, hasMap, subtractFees)} prevProfit={unitProfit(row.prev, hasMap, subtractFees)}
             hasMapping={hasMap} curLabel={curLabel} prevLabel={prevLabel} />
           <h3 className="mt-5 mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Core expenses by category</h3>
           {cats.length === 0 ? <NoData /> : (
-            <table className="w-full text-sm">
+            <table className="w-full text-sm" data-testid="core-categories">
               <thead><tr className="border-b border-border text-xs text-muted-foreground">
                 <th className="py-1.5 pr-4 text-left font-medium">Category</th>
                 <th className="py-1.5 px-3 text-right font-medium">{curLabel}</th>
@@ -330,25 +364,52 @@ function UnitDetail({ row, bookings, expenses, today, mode, years, curLabel, pre
           )}
         </div>
         <div>
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Month by month, {yA} and {yB}</h3>
-            <Toggle value={metric} onChange={setMetric}
-              options={[{ value: "revenue", label: "Revenue" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Profit" }]} />
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Month by month</h3>
+            <Toggle value={metric} onChange={setMetric} options={CHART_METRICS} />
           </div>
-          <ResponsiveContainer width="100%" height={280}>
-            <BarChart data={series} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-              <XAxis dataKey="month" tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} />
-              <YAxis tickFormatter={(v: number) => `$${Math.round(v / 1000)}k`} tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} width={48} />
-              <Tooltip formatter={(v: unknown) => (typeof v === "number" ? usd(v) : "no data")}
-                contentStyle={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }} />
-              <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Bar dataKey={String(yA)} fill="var(--chart-1)" radius={[3, 3, 0, 0]} />
-              <Bar dataKey={String(yB)} fill="var(--chart-2)" radius={[3, 3, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
+          <div data-testid="monthly-chart">
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={series} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+                <XAxis dataKey="month" tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} />
+                <YAxis tickFormatter={(v: number) => (metric === "nights" ? String(v) : `$${Math.round(v / 1000)}k`)} tick={{ fontSize: 11, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} width={48} />
+                <Tooltip formatter={(v: unknown) => (typeof v === "number" ? (metric === "nights" ? num(v) : usd(v)) : "no data")}
+                  contentStyle={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }} />
+                <Legend wrapperStyle={{ fontSize: 12 }} />
+                <Bar dataKey={kA} fill="var(--chart-1)" radius={[3, 3, 0, 0]} />
+                <Bar dataKey={kB} fill="var(--chart-2)" radius={[3, 3, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          <table className="mt-3 w-full text-xs" data-testid="monthly-table">
+            <thead><tr className="border-b border-border text-muted-foreground">
+              <th className="py-1 pr-3 text-left font-medium">Month</th>
+              <th className="py-1 px-2 text-right font-medium">{kA}</th>
+              <th className="py-1 pl-2 text-right font-medium">{kB}</th>
+            </tr></thead>
+            <tbody>
+              {series.map(s => (
+                <tr key={s.month} className="border-b border-border/40">
+                  <td className="py-1 pr-3">{s.month}</td>
+                  <td className="py-1 px-2 text-right tabular-nums">{fmt(s[kA] as number | null)}</td>
+                  <td className="py-1 pl-2 text-right tabular-nums">{fmt(s[kB] as number | null)}</td>
+                </tr>
+              ))}
+              {yearView && (
+                <tr className="font-medium" data-testid="monthly-total">
+                  <td className="py-1 pr-3">Total</td>
+                  <td className="py-1 px-2 text-right tabular-nums">{fmt(total(kA))}</td>
+                  <td className="py-1 pl-2 text-right tabular-nums">{fmt(total(kB))}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
           <p className="mt-1 text-[11px] text-muted-foreground">
-            Full calendar months{mode === "year" ? "" : ` of ${yA} and ${yB}`}; expenses by expense date; empty months have no data.
+            {yearView
+              ? "Each month is cut to the compared period, so the months add up to the period."
+              : `Months of each year up to the compared month; the ${MONTHS[(pA.month ?? 1) - 1]} figures are the compared period.`}
+            {" "}Expenses by expense date; empty months have no data.
           </p>
         </div>
       </div>
