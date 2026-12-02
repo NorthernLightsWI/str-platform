@@ -4,26 +4,7 @@ import {
   fetchBookings,
   type OwnerRezCredentials,
 } from "@/lib/integrations/ownerrez"
-
-// ── Status normaliser ─────────────────────────────────────────────────────────
-
-type BookingStatus = "pending" | "confirmed" | "cancelled" | "completed"
-
-const STATUS_MAP: Record<string, BookingStatus> = {
-  inquiry    : "pending",
-  tentative  : "pending",
-  reserved   : "confirmed",
-  booked     : "confirmed",
-  confirmed  : "confirmed",
-  cancelled  : "cancelled",
-  canceled   : "cancelled",
-  completed  : "completed",
-  checked_out: "completed",
-}
-
-function normaliseStatus(raw: string): BookingStatus {
-  return STATUS_MAP[raw.toLowerCase()] ?? "confirmed"
-}
+import { bookingsSince, mapBookings, type SkipReason } from "@/lib/sync/ownerrez-bookings"
 
 // ── Core sync function ────────────────────────────────────────────────────────
 
@@ -71,6 +52,19 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
     ownerId = admin.id
   }
 
+  // Bookings are read incrementally: everything created or changed in OwnerRez since the last
+  // successful sync started (minus an overlap), so edits to old bookings are picked up too.
+  const { data: lastOk } = await (supabase as any)
+    .from("sync_log")
+    .select("started_at")
+    .eq("sync_type", "full")
+    .eq("status", "success")
+    .not("started_at", "is", null)
+    .order("started_at", { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  const bookingsSinceUtc = bookingsSince(lastOk?.started_at)
+
   // Open sync log entry
   const { data: syncEntry } = await supabase
     .from("sync_log")
@@ -81,6 +75,7 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
   const syncId = syncEntry?.id
   let propertiesSynced = 0
   let bookingsSynced   = 0
+  let skippedBookings  : Partial<Record<SkipReason, number>> = {}
 
   try {
     // Properties
@@ -123,36 +118,17 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
       (uuidRows ?? []).map((r) => [r.ownerrez_id!, r.id] as const),
     )
 
-    // Bookings
-    const orBookings = await fetchBookings(creds, orPropertyIds)
+    // Bookings: guest bookings and owner stays; blocks and holds are skipped (see ownerrez-bookings.ts)
+    const orBookings = await fetchBookings(creds, orPropertyIds, bookingsSinceUtc)
+    const { rows: bookingRows, skipped } = mapBookings(orBookings, propertyIdMap)
+    skippedBookings = skipped
 
-    const bookingRows = orBookings
-      .map((b) => {
-        const propertyUuid = propertyIdMap.get(String(b.property_id))
-        if (!propertyUuid) return null
-        return {
-          ownerrez_id  : String(b.id),
-          property_id  : propertyUuid,
-          arrival      : b.arrival,
-          departure    : b.departure,
-          total_amount : b.total_amount,
-          listing_site : b.listing_site,
-          status       : normaliseStatus(b.status),
-          is_block     : false,
-          num_guests   : (b.adults ?? 0) + (b.children ?? 0) || null,
-          guest_name   : b.guest
-            ? `${b.guest.first_name} ${b.guest.last_name}`.trim()
-            : null,
-          guest_email  : b.guest?.email  ?? null,
-          guest_phone  : b.guest?.phone  ?? null,
-        }
-      })
-      .filter((r): r is NonNullable<typeof r> => r !== null)
-
-    const { error: bookingErr } = await supabase
-      .from("bookings")
-      .upsert(bookingRows, { onConflict: "ownerrez_id" })
-    if (bookingErr) throw bookingErr
+    for (let i = 0; i < bookingRows.length; i += 200) {
+      const { error: bookingErr } = await (supabase as any)
+        .from("bookings")
+        .upsert(bookingRows.slice(i, i + 200), { onConflict: "ownerrez_id" })
+      if (bookingErr) throw bookingErr
+    }
     bookingsSynced = bookingRows.length
 
     if (syncId) {
@@ -163,6 +139,7 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
           records_synced : propertiesSynced + bookingsSynced,
           records_failed : 0,
           completed_at   : new Date().toISOString(),
+          metadata       : { bookings_since: bookingsSinceUtc, bookings_skipped: skippedBookings },
         })
         .eq("id", syncId)
     }
@@ -180,6 +157,7 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
           error_message  : message,
           records_synced : propertiesSynced + bookingsSynced,
           completed_at   : new Date().toISOString(),
+          metadata       : { bookings_since: bookingsSinceUtc },
         })
         .eq("id", syncId)
     }
