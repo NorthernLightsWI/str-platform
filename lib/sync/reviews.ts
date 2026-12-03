@@ -1,9 +1,24 @@
 import { createAdminClient } from "@/lib/supabase/admin"
 import { fetchReviewsForProperty, type OwnerRezCredentials } from "@/lib/integrations/ownerrez"
+import { mapReview, type LinkedBooking } from "@/lib/sync/reviews-map"
 
 const BETWEEN_PROPERTIES_MS = 3_000
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+
+// Our bookings by OwnerRez id, to link each review to its stay and name its guest. Read once per sync.
+export async function loadLinkedBookings(supabase: any): Promise<Map<string, LinkedBooking>> {
+  const out = new Map<string, LinkedBooking>()
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await supabase
+      .from("bookings").select("id, ownerrez_id, guest_name").not("ownerrez_id", "is", null)
+      .order("id").range(offset, offset + 999)
+    if (error) throw new Error(`Could not read bookings: ${error.message}`)
+    for (const b of data ?? []) out.set(String(b.ownerrez_id), { id: b.id, guest_name: b.guest_name })
+    if (!data || data.length < 1000) break
+  }
+  return out
+}
 
 export type ReviewsSyncResult = {
   propertiesProcessed : number
@@ -51,6 +66,7 @@ export async function runReviewsSync(): Promise<ReviewsSyncResult> {
       .not("ownerrez_id", "is", null)
 
     const props = properties ?? []
+    const bookings = await loadLinkedBookings(supabase)
 
     for (let i = 0; i < props.length; i++) {
       if (i > 0) await sleep(BETWEEN_PROPERTIES_MS)
@@ -60,27 +76,9 @@ export async function runReviewsSync(): Promise<ReviewsSyncResult> {
 
       const orReviews = await fetchReviewsForProperty(creds, prop.ownerrez_id)
 
-      const reviewRows = orReviews.map(r => {
-        // OwnerRez v2 field names vary — try all known aliases so nothing is
-        // silently dropped when the API uses a different key than expected.
-        const a = r as any  // escape hatch for undocumented / aliased fields
-        return ({
-        ownerrez_id          : String(r.id),
-        property_id          : prop.id,
-        listing_site         : r.listing_site  ?? a.platform    ?? a.channel       ?? null,
-        reviewer_name        : r.reviewer_name ?? a.guest_name  ?? a.author        ?? a.guest?.name ?? null,
-        overall_rating       : r.rating        ?? a.overall     ?? a.overall_rating ?? a.score       ?? null,
-        cleanliness_rating   : r.cleanliness   ?? a.cleanliness_rating             ?? null,
-        communication_rating : r.communication ?? a.communication_rating           ?? null,
-        location_rating      : r.location      ?? a.location_rating                ?? null,
-        accuracy_rating      : r.accuracy      ?? a.accuracy_rating                ?? null,
-        value_rating         : r.value         ?? a.value_rating                   ?? null,
-        review_text          : r.comments      ?? a.body        ?? a.review        ?? a.review_text  ?? null,
-        response_text        : r.response      ?? a.response_text                  ?? null,
-        response_at          : r.response_date  ?? a.response_at  ?? null,
-        reviewed_at          : r.submitted_date ?? a.submitted_at ?? a.reviewed_at ?? null,
-      })
-      })
+      // lib/sync/reviews-map.ts: stars, date, body, response, booking and reviewer name (see the field list there).
+      // The upsert matches on ownerrez_id, so stored reviews are updated in place; nothing is ever deleted.
+      const reviewRows = orReviews.map(r => mapReview(r as Record<string, any>, prop.id, bookings))
 
       if (reviewRows.length > 0) {
         const { error } = await supabase
