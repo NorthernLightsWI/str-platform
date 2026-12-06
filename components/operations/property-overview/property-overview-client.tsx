@@ -7,6 +7,7 @@ import {
 } from "lucide-react"
 import { MarkCleanButton } from "@/components/operations/mark-clean-button"
 import { cn } from "@/lib/utils"
+import { formatLocalTime } from "@/lib/stay-times"
 
 // ── Types (exported so page.tsx can use them) ─────────────────────────────────
 
@@ -23,6 +24,8 @@ export type CardData = {
   currentGuest   : string | null
   currentArrival : string | null
   currentDepart  : string | null
+  currentCheckoutISO: string | null   // current stay's checkout moment (property's own time)
+  nextCheckinISO    : string | null   // next stay's check-in moment (property's own time)
   nightsLeft     : number | null
   checkoutHrsAgo : number | null
   lastBookingId  : string | null
@@ -152,6 +155,9 @@ function PropertyCard({ card }: { card: CardData }) {
                 {card.currentArrival && card.currentDepart
                   ? `${fmtDate(card.currentArrival)} – ${fmtDate(card.currentDepart)}`
                   : ""}
+                {card.currentCheckoutISO && (
+                  <span data-testid="checkout-time">{`, out ${formatLocalTime(card.currentCheckoutISO)}`}</span>
+                )}
                 {card.nightsLeft !== null && (
                   <span className="ml-1 text-blue-400">
                     · {card.nightsLeft} {card.nightsLeft === 1 ? "night" : "nights"} left
@@ -186,7 +192,11 @@ function PropertyCard({ card }: { card: CardData }) {
             </div>
             <p className="text-xs text-muted-foreground">
               {card.nextArrival && card.nextNights !== null
-                ? `${fmtDate(card.nextArrival)} · ${card.nextNights} ${card.nextNights === 1 ? "night" : "nights"}`
+                ? <>
+                    {fmtDate(card.nextArrival)}
+                    {card.nextCheckinISO && <>{", "}<span data-testid="checkin-time">{formatLocalTime(card.nextCheckinISO)}</span></>}
+                    {` · ${card.nextNights} ${card.nextNights === 1 ? "night" : "nights"}`}
+                  </>
                 : ""}
             </p>
           </div>

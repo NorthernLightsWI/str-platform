@@ -3,12 +3,15 @@ import {
   DashboardClient,
   type CleaningTask,
 } from "@/components/operations/cleaner-dashboard/dashboard-client"
+import { todayLocal } from "@/lib/local-date"
+import { stayInstant } from "@/lib/stay-times"
+import { loadStayTimes } from "@/lib/stay-times-load"
 
 // ── Date helpers ──────────────────────────────────────────────────────────────
 
-function utcToday() {
-  const n = new Date()
-  return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate()))
+// Today where the properties are (America/Chicago), held as midnight UTC so the plain-date helpers below work.
+function localToday() {
+  return new Date(todayLocal() + "T00:00:00Z")
 }
 
 function addDays(d: Date, n: number) {
@@ -35,12 +38,12 @@ function monthStart(d: Date) {
 export default async function CleanerDashboardPage() {
   const supabase = await createClient()
 
-  const today      = utcToday()
+  const today      = localToday()
   const todayStr   = toYMD(today)
   const wkStart    = weekStart(today)
   const moStart    = monthStart(today)
 
-  const [{ data: propData }, { data: bkData }, { data: cleanData }, { data: inProgressData }] =
+  const [{ data: propData }, { data: bkData }, { data: cleanData }, { data: inProgressData }, timesFor] =
     await Promise.all([
       (supabase as any)
         .from("visible_properties")
@@ -71,6 +74,9 @@ export default async function CleanerDashboardPage() {
         .select("id, property_id, notes")
         .eq("status", "in_progress")
         .gte("scheduled_date", toYMD(addDays(today, -7))),
+
+      // Each property's check-in / check-out times (app defaults when it has none)
+      loadStayTimes(),
     ])
 
   const properties: any[] = propData ?? []
@@ -99,12 +105,15 @@ export default async function CleanerDashboardPage() {
 
     if (!lastBooking) continue  // no past booking → skip
 
+    // This property's own check-in / check-out times, as moments in America/Chicago
+    const times      = timesFor(p.id)
+    const checkoutAt = stayInstant(lastBooking.departure, times.checkOut)
+
     // Check if already cleaned after last checkout
     const lastClean = cleanedProp.get(p.id)
     if (lastClean) {
-      const cleanedAt = lastClean.completed_at ?? (lastClean.scheduled_date + "T23:59:59Z")
-      const checkoutAt = lastBooking.departure + "T11:00:00Z"
-      if (cleanedAt > checkoutAt) continue  // already cleaned → skip
+      const cleanedAt = lastClean.completed_at ?? stayInstant(lastClean.scheduled_date, "23:59")
+      if (Date.parse(cleanedAt) > Date.parse(checkoutAt)) continue  // already cleaned → skip
     }
 
     // Determine period bucket
@@ -120,9 +129,9 @@ export default async function CleanerDashboardPage() {
       .sort((a, b) => a.arrival.localeCompare(b.arrival))
     const nextBooking = future[0] ?? null
 
-    // Check-in target: arrival date at 16:00 UTC (standard 4pm check-in)
+    // Check-in target: arrival date at this property's check-in time, America/Chicago
     const nextCheckinISO = nextBooking
-      ? nextBooking.arrival + "T16:00:00Z"
+      ? stayInstant(nextBooking.arrival, times.checkIn)
       : null
 
     const inProg = inProgProp.get(p.id) ?? null
@@ -134,6 +143,7 @@ export default async function CleanerDashboardPage() {
       state           : p.state,
       lastGuestName   : lastBooking.guest_name ?? null,
       departureDate   : lastBooking.departure,
+      checkoutISO     : checkoutAt,
       nextGuestName   : nextBooking?.guest_name ?? null,
       nextArrivalDate : nextBooking?.arrival    ?? null,
       nextCheckinISO,

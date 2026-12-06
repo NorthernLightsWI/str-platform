@@ -6,12 +6,15 @@ import {
   type PropertyStatus,
   STATUS_ORDER,
 } from "@/components/operations/property-overview/property-overview-client"
+import { todayLocal } from "@/lib/local-date"
+import { stayInstant } from "@/lib/stay-times"
+import { loadStayTimes } from "@/lib/stay-times-load"
 
 // ── Date helpers ──────────────────────────────────────────────────────────────
 
-function utcToday() {
-  const n = new Date()
-  return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate()))
+// Today where the properties are (America/Chicago), held as midnight UTC so the plain-date helpers below work.
+function localToday() {
+  return new Date(todayLocal() + "T00:00:00Z")
 }
 
 function addDays(d: Date, n: number) {
@@ -33,10 +36,11 @@ function daysBetween(a: string, b: string) {
 export default async function PropertyOverviewPage() {
   const supabase = await createClient()
 
-  const today    = utcToday()
+  const now      = Date.now()
+  const today    = localToday()
   const todayStr = toYMD(today)
 
-  const [{ data: propData }, { data: bkData }, { data: cleanData }] = await Promise.all([
+  const [{ data: propData }, { data: bkData }, { data: cleanData }, timesFor] = await Promise.all([
     (supabase as any)
       .from("visible_properties")
       .select("id, external_name, internal_name, city, state, parent_property_id")
@@ -58,6 +62,9 @@ export default async function PropertyOverviewPage() {
       .eq("status", "completed")
       .gte("scheduled_date", toYMD(addDays(today, -90)))
       .order("completed_at", { ascending: false }),
+
+    // Each property's check-in / check-out times (app defaults when it has none)
+    loadStayTimes(),
   ])
 
   const properties: any[] = propData ?? []
@@ -83,8 +90,11 @@ export default async function PropertyOverviewPage() {
     lastBooking   : (typeof bookings)[number] | null
     nextBooking   : (typeof bookings)[number] | null
     checkoutHrs   : number | null
+    currentCheckoutISO: string | null
+    nextCheckinISO    : string | null
   } {
-    const pb = bookings.filter(b => b.property_id === propId)
+    const pb    = bookings.filter(b => b.property_id === propId)
+    const times = timesFor(propId)   // this property's own times, as moments in America/Chicago
 
     const current = pb.find(b => b.arrival <= todayStr && b.departure > todayStr) ?? null
 
@@ -100,16 +110,16 @@ export default async function PropertyOverviewPage() {
 
     const lastClean = cleanByProp.get(propId) ?? null
 
+    const checkoutAt  = lastBooking ? Date.parse(stayInstant(lastBooking.departure, times.checkOut)) : null
+    const checkoutHrs = checkoutAt !== null ? (now - checkoutAt) / 3_600_000 : null
+
     let status: PropertyStatus
     if (current) {
       status = "occupied"
-    } else if (lastBooking) {
-      const checkoutAt = new Date(lastBooking.departure + "T11:00:00Z")
-      const hoursAgo   = (today.getTime() - checkoutAt.getTime()) / 3_600_000
-
-      if (hoursAgo <= 48) {
+    } else if (lastBooking && checkoutAt !== null && checkoutHrs !== null) {
+      if (checkoutHrs <= 48) {
         const wasCleanedAfter = lastClean &&
-          (lastClean.completed_at ?? lastClean.scheduled_date + "T23:59:59Z") > checkoutAt.toISOString()
+          Date.parse(lastClean.completed_at ?? stayInstant(lastClean.scheduled_date, "23:59")) > checkoutAt
         status = wasCleanedAfter ? "clean" : "needs_cleaning"
       } else {
         const wasCleanedAfter = lastClean && lastClean.scheduled_date >= lastBooking.departure
@@ -119,10 +129,10 @@ export default async function PropertyOverviewPage() {
       status = lastClean ? "clean" : "vacant"
     }
 
-    const checkoutAt  = lastBooking ? new Date(lastBooking.departure + "T11:00:00Z") : null
-    const checkoutHrs = checkoutAt ? (today.getTime() - checkoutAt.getTime()) / 3_600_000 : null
+    const currentCheckoutISO = current     ? stayInstant(current.departure,   times.checkOut) : null
+    const nextCheckinISO     = nextBooking ? stayInstant(nextBooking.arrival, times.checkIn)  : null
 
-    return { status, current, lastBooking, nextBooking, checkoutHrs }
+    return { status, current, lastBooking, nextBooking, checkoutHrs, currentCheckoutISO, nextCheckinISO }
   }
 
   // Compute cards — skip children (they're merged into parent cards)
@@ -141,7 +151,7 @@ export default async function PropertyOverviewPage() {
         STATUS_ORDER[cur.status] < STATUS_ORDER[best.status] ? cur : best
       )
 
-      const { status, current, lastBooking, nextBooking, checkoutHrs } = worstState
+      const { status, current, lastBooking, nextBooking, checkoutHrs, currentCheckoutISO, nextCheckinISO } = worstState
 
       return {
         id             : p.id,
@@ -154,6 +164,8 @@ export default async function PropertyOverviewPage() {
         currentGuest   : current?.guest_name   ?? null,
         currentArrival : current?.arrival      ?? null,
         currentDepart  : current?.departure    ?? null,
+        currentCheckoutISO,
+        nextCheckinISO,
         nightsLeft     : current ? daysBetween(todayStr, current.departure) : null,
         checkoutHrsAgo : status === "needs_cleaning" ? checkoutHrs : null,
         lastBookingId  : lastBooking?.id ?? null,

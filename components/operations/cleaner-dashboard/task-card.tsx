@@ -7,6 +7,7 @@ import {
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { saveCleaningNotes, markAsCleanWithNotes } from "@/app/actions/cleaning"
+import { formatLocalTime } from "@/lib/stay-times"
 
 export type TaskCardProps = {
   propertyId       : string
@@ -15,9 +16,10 @@ export type TaskCardProps = {
   state            : string | null
   lastGuestName    : string | null
   departureDate    : string          // YYYY-MM-DD
+  checkoutISO      : string          // checkout moment (property's own time, America/Chicago)
   nextGuestName    : string | null
   nextArrivalDate  : string | null   // YYYY-MM-DD
-  nextCheckinISO   : string | null   // target datetime for countdown
+  nextCheckinISO   : string | null   // check-in moment, target for the countdown
   lastBookingId    : string | null
   existingRecordId : string | null
   existingNotes    : string | null
@@ -68,7 +70,7 @@ function fmtDate(ymd: string) {
 export function TaskCard(props: TaskCardProps) {
   const {
     propertyId, propertyName, city, state,
-    lastGuestName, departureDate,
+    lastGuestName, departureDate, checkoutISO,
     nextGuestName, nextArrivalDate, nextCheckinISO,
     lastBookingId,
     existingRecordId, existingNotes,
@@ -143,8 +145,8 @@ export function TaskCard(props: TaskCardProps) {
           <User className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="text-muted-foreground min-w-0 truncate">
             {lastGuestName
-              ? <><span className="text-foreground font-medium">{lastGuestName}</span>{" checked out "}{fmtDate(departureDate)}</>
-              : <>Checked out {fmtDate(departureDate)}</>}
+              ? <><span className="text-foreground font-medium">{lastGuestName}</span>{" checked out "}{fmtDate(departureDate)}{", "}<span data-testid="checkout-time">{formatLocalTime(checkoutISO)}</span></>
+              : <>Checked out {fmtDate(departureDate)}{", "}<span data-testid="checkout-time">{formatLocalTime(checkoutISO)}</span></>}
           </span>
         </div>
 
@@ -155,6 +157,7 @@ export function TaskCard(props: TaskCardProps) {
               {nextGuestName
                 ? <><span className="text-foreground font-medium">{nextGuestName}</span>{" arrives "}{fmtDate(nextArrivalDate)}</>
                 : <>Next arrival {fmtDate(nextArrivalDate)}</>}
+              {nextCheckinISO && <>{", "}<span data-testid="checkin-time">{formatLocalTime(nextCheckinISO)}</span></>}
             </span>
           </div>
         )}

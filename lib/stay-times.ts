@@ -7,6 +7,9 @@
 //   3. the constants below                                         (only if the setting is missing)
 // Times are local to the thermostat time zone (app_settings thermostat_timezone, America/Chicago).
 
+import { LOCAL_TIMEZONE } from "./local-date"
+import { localToUtc } from "./thermostat/time"
+
 export const DEFAULT_CHECKIN_TIME  = "15:00:00"
 export const DEFAULT_CHECKOUT_TIME = "10:00:00"
 
@@ -95,4 +98,25 @@ export function stayTimesUpdate(checkIn: unknown, checkOut: unknown): { check_in
   if (!ci) return { error: "Check-in time is not a valid time" }
   if (!co) return { error: "Check-out time is not a valid time" }
   return { check_in_time: ci, check_out_time: co }
+}
+
+// ── Instants and display ────────────────────────────────────────────────────
+
+/** When a local date + time happens where the properties are (America/Chicago), as a UTC ISO string. Right across daylight-saving changes. */
+export function stayInstant(ymd: string, time: string, tz: string = LOCAL_TIMEZONE): string {
+  return localToUtc(ymd, normalizeTime(time) ?? time, tz)
+}
+
+/** An instant as local clock time where the properties are, e.g. "3:00 PM". Never UTC. */
+export function formatLocalTime(iso: string, tz: string = LOCAL_TIMEZONE): string {
+  return new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: tz })
+}
+
+/** Each property's times: its own row if it has one, else the app defaults. */
+export function stayTimesLookup(
+  rows    : { property_id: string; check_in_time?: unknown; check_out_time?: unknown }[],
+  defaults: { checkIn: string; checkOut: string },
+): (propertyId: string) => { checkIn: string; checkOut: string } {
+  const byId = new Map(rows.map(r => [r.property_id, r]))
+  return id => { const t = stayTimesFor(byId.get(id), defaults); return { checkIn: t.checkIn, checkOut: t.checkOut } }
 }
