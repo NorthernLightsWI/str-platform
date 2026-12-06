@@ -9,6 +9,7 @@ import { staysFromBookings } from "./occupancy"
 import { evaluateThermostat, isEligible } from "./rules"
 import { syncAlerts, type AlertStore, type SyncSummary } from "./sync"
 import { notifyCriticalAlerts } from "./notify"
+import { DEFAULT_CHECKIN_TIME, DEFAULT_CHECKOUT_TIME } from "@/lib/stay-times"
 import {
   thresholdsFrom,
   type EvaluatedAlert,
@@ -84,8 +85,8 @@ export async function loadContexts(
   const tz      = str(settings.thermostat_timezone, "America/Chicago")
   const poiById = new Map<string, any>(poi.map((p: any) => [p.property_id, p]))
   const timesFor = (id: string) => ({
-    checkIn : str(poiById.get(id)?.check_in_time,  str(settings.default_checkin_time,  "16:00:00")),
-    checkOut: str(poiById.get(id)?.check_out_time, str(settings.default_checkout_time, "11:00:00")),
+    checkIn : str(poiById.get(id)?.check_in_time,  str(settings.default_checkin_time,  DEFAULT_CHECKIN_TIME)),
+    checkOut: str(poiById.get(id)?.check_out_time, str(settings.default_checkout_time, DEFAULT_CHECKOUT_TIME)),
   })
   const settingsByProp = new Map<string, any>(propSettings.map((s: any) => [s.property_id, s]))
   const thresholds     = thresholdsFrom(settings)

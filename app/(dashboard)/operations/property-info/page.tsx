@@ -11,6 +11,7 @@ import {
 import { todayLocal } from "@/lib/local-date"
 import { canCompleteRecurring, dueItems, GRACE_SETTING, graceDaysFrom, hiddenNote, itemsByListing, type RecurringProperty } from "@/lib/recurring"
 import { countRecurringOnHidden } from "@/lib/hidden-properties"
+import { defaultStayTimes } from "@/lib/stay-times"
 import { effectiveClimate, LIMIT_FIELDS, LIMIT_KEYS, toNumOrNull, type SettingsMap } from "@/lib/thermostat/limits"
 
 export default async function PropertyInfoPage() {
@@ -32,6 +33,7 @@ export default async function PropertyInfoPage() {
     { data: historyData },
     { data: graceData },
     recurringOnHidden,
+    { data: stayDefaultData },
   ] = await Promise.all([
     supabase
       .from("profiles")
@@ -87,6 +89,8 @@ export default async function PropertyInfoPage() {
     admin.from("app_settings").select("value").eq("key", GRACE_SETTING).maybeSingle(),
 
     countRecurringOnHidden(),
+
+    admin.from("app_settings").select("key, value").in("key", ["default_checkin_time", "default_checkout_time"]),
   ])
 
   const role    = profile?.role ?? "admin"
@@ -108,6 +112,8 @@ export default async function PropertyInfoPage() {
   const byListing   = itemsByListing(recurring, listings)
   const note        = hiddenNote(dueItems(recurring, listings, today, graceDays).notShown, recurringOnHidden)
   const changelog  = ((changelogData as any[] | null) ?? []) as ChangelogEntry[]
+
+  const stayDefaults = defaultStayTimes(Object.fromEntries((stayDefaultData ?? []).map((s: any) => [s.key, s.value])))
 
   const climateById = new Map<string, any>((climateData ?? []).map((c: any) => [c.id, c]))
   const settings: SettingsMap = Object.fromEntries((settingsData ?? []).map(s => [s.key, s.value]))
@@ -149,7 +155,7 @@ export default async function PropertyInfoPage() {
           <p className="mt-1 text-xs text-muted-foreground">Add active properties to manage their info.</p>
         </div>
       ) : (
-        <PropertyInfoClient properties={properties} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
+        <PropertyInfoClient properties={properties} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} stayDefaults={stayDefaults} />
       )}
     </div>
   )

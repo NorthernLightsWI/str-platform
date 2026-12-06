@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache"
 import { createClient }      from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { defaultStayTimes, formatTime12, propertyInfoPayload, stayTimesUpdate } from "@/lib/stay-times"
 
 // ── Auth helper ───────────────────────────────────────────────────────────────
 
@@ -57,9 +58,15 @@ export async function upsertPropertyInfo(
   if (!["admin", "cleaner"].includes(user.role)) return { error: "Forbidden" }
 
   const admin = createAdminClient()
-  const { error } = await admin
-    .from("property_operational_info")
-    .upsert({ ...data, property_id: propertyId } as any, { onConflict: "property_id" })
+  // Check-in/out times are saved only by saveStayTimes. A property without a row gets the app defaults.
+  const { row, error: readError } = await infoRow(admin, propertyId)
+  if (readError) return { error: readError }
+  const defaults = row ? null : await appStayDefaults(admin)
+  if (defaults && "error" in defaults) return { error: defaults.error }
+  const payload = propertyInfoPayload(propertyId, data, !!row, defaults ?? { checkIn: "", checkOut: "" })
+  const { error } = row
+    ? await admin.from("property_operational_info").upsert(payload as any, { onConflict: "property_id" })
+    : await admin.from("property_operational_info").insert(payload as any)
 
   if (error) return { error: error.message }
 
@@ -68,6 +75,50 @@ export async function upsertPropertyInfo(
       await logChange(propertyId, user.id, user.name, cf.field, cf.oldValue, cf.newValue)
     }
   }
+
+  revalidatePath("/operations/property-info")
+  return { ok: true }
+}
+
+// No row seen means a plain insert (never an upsert), so a row the view does not show is never overwritten.
+async function infoRow(admin: any, propertyId: string): Promise<{ row: any | null; error?: string }> {
+  const { data, error } = await admin
+    .from("visible_property_operational_info").select("property_id, check_in_time, check_out_time").eq("property_id", propertyId).maybeSingle()
+  return error ? { row: null, error: error.message } : { row: data ?? null }
+}
+
+async function appStayDefaults(admin: any): Promise<{ checkIn: string; checkOut: string } | { error: string }> {
+  const { data, error } = await admin.from("app_settings").select("key, value").in("key", ["default_checkin_time", "default_checkout_time"])
+  if (error) return { error: error.message }
+  return defaultStayTimes(Object.fromEntries((data ?? []).map((r: any) => [r.key, r.value])))
+}
+
+// ── Check-in / check-out times (admins only: the thermostat planner and alerts use them) ──
+
+export async function saveStayTimes(
+  propertyId: string,
+  checkIn   : string,
+  checkOut  : string,
+): Promise<{ ok?: boolean; error?: string }> {
+  const user = await getUser()
+  if (!user) return { error: "Unauthorized" }
+  if (user.role !== "admin") return { error: "Only admins can change check-in and check-out times" }
+
+  const times = stayTimesUpdate(checkIn, checkOut)
+  if ("error" in times) return { error: times.error }
+
+  const admin = createAdminClient()
+  const { row, error: readError } = await infoRow(admin, propertyId)
+  if (readError) return { error: readError }
+
+  const { error } = row
+    ? await (admin as any).from("property_operational_info").update(times).eq("property_id", propertyId)
+    : await (admin as any).from("property_operational_info").insert({ property_id: propertyId, ...times })
+  if (error) return { error: error.message }
+
+  const old = (k: "check_in_time" | "check_out_time") => (row?.[k] ? formatTime12(row[k]) : null)
+  if (old("check_in_time")  !== formatTime12(times.check_in_time))  await logChange(propertyId, user.id, user.name, "check_in_time",  old("check_in_time"),  formatTime12(times.check_in_time))
+  if (old("check_out_time") !== formatTime12(times.check_out_time)) await logChange(propertyId, user.id, user.name, "check_out_time", old("check_out_time"), formatTime12(times.check_out_time))
 
   revalidatePath("/operations/property-info")
   return { ok: true }
@@ -155,9 +206,14 @@ export async function saveLockboxPhotoUrl(
   if (!["admin", "cleaner"].includes(user.role)) return { error: "Forbidden" }
 
   const admin = createAdminClient()
-  const { error } = await (admin as any)
-    .from("property_operational_info")
-    .upsert({ property_id: propertyId, lockbox_photo_url: url } as any, { onConflict: "property_id" })
+  const { row, error: readError } = await infoRow(admin, propertyId)
+  if (readError) return { error: readError }
+  const defaults = row ? null : await appStayDefaults(admin)
+  if (defaults && "error" in defaults) return { error: defaults.error }
+  const payload = propertyInfoPayload(propertyId, { lockbox_photo_url: url }, !!row, defaults ?? { checkIn: "", checkOut: "" })
+  const { error } = row
+    ? await (admin as any).from("property_operational_info").upsert(payload, { onConflict: "property_id" })
+    : await (admin as any).from("property_operational_info").insert(payload)
 
   if (error) return { error: error.message }
 

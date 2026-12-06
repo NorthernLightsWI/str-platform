@@ -13,6 +13,7 @@ import { getOutdoorTempF } from "@/lib/weather"
 import { localToUtc } from "./time"
 import { diffSchedules, ms, planWindows, SCHEDULE_GAP_MS, type ExistingRow, type Wanted } from "./schedule-plan"
 import { buildPropertyGroups } from "@/lib/property-groups"
+import { DEFAULT_CHECKIN_TIME, DEFAULT_CHECKOUT_TIME } from "@/lib/stay-times"
 
 const LOOKAHEAD_DAYS = 14
 // Dates are local but "today" below is UTC, so a stay must not drop out of the query the evening
@@ -127,8 +128,8 @@ export async function reconcileAll(
   }
   const apiKey        = text("seam_api_key", "").trim()
   const tz            = text("thermostat_timezone", "America/Chicago")
-  const defCiTime     = text("default_checkin_time", "16:00:00")
-  const defCoTime     = text("default_checkout_time", "11:00:00")
+  const defCiTime     = text("default_checkin_time", DEFAULT_CHECKIN_TIME)
+  const defCoTime     = text("default_checkout_time", DEFAULT_CHECKOUT_TIME)
   const workspaceMode = text("seam_workspace_mode", "sandbox")
   const setback       = setbackFrom(climateConfig.settings)
 

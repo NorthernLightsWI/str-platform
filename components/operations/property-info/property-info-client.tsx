@@ -15,11 +15,13 @@ import {
   addVendorContact,
   updateVendorContact,
   deleteVendorContact,
+  saveStayTimes,
 } from "@/app/actions/property-info"
 import { addRecurringItem, markRecurringComplete, updateRecurringInterval } from "@/app/actions/recurring"
 import { DeleteButton, DoneForm, IntervalInput, UndoButton } from "@/components/operations/recurring/done-form"
 import { dueStatus, RECURRING_PRESETS, type DueStatus } from "@/lib/recurring"
 import { ClimateSection, type PropertyClimate } from "./climate-section"
+import { StayTimesSection } from "./stay-times-section"
 import { compressImage, uploadPropertyPhoto } from "@/lib/image-upload"
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -36,7 +38,11 @@ export type PropertyInfo = {
   trash_notes      : string | null
   recycle_day      : string | null
   cleaner_notes    : string | null
+  check_in_time   ?: string | null
+  check_out_time  ?: string | null
 }
+
+export type StayDefaults = { checkIn: string; checkOut: string }
 
 export type VendorContact = {
   id         : string
@@ -1168,10 +1174,11 @@ function ChangeLogSection({ entries }: { entries: ChangelogEntry[] }) {
 // ── Detail panel ──────────────────────────────────────────────────────────────
 
 function DetailPanel({
-  property, role, canEdit, canComplete, today, graceDays,
+  property, role, canEdit, canComplete, today, graceDays, stayDefaults,
 }: {
   property   : PropertyItemFull
   role       : string
+  stayDefaults: StayDefaults
   canEdit    : boolean
   canComplete: boolean
   today      : string
@@ -1189,6 +1196,12 @@ function DetailPanel({
         )}
       </div>
 
+      <StayTimesSection
+        row={property.info}
+        defaults={stayDefaults}
+        canEdit={role === "admin"}
+        save={(checkIn, checkOut) => saveStayTimes(property.id, checkIn, checkOut)}
+      />
       <AccessEntrySection      property={property} canEdit={canEdit} />
       <VendorContactsSection   property={property} canEdit={canEdit} />
       <TrashSection            property={property} canEdit={canEdit} />
@@ -1214,8 +1227,10 @@ export function PropertyInfoClient({
   canComplete,
   today,
   graceDays,
+  stayDefaults,
 }: {
   properties : PropertyItemFull[]
+  stayDefaults: StayDefaults
   role       : string
   canEdit    : boolean
   canComplete: boolean
@@ -1264,7 +1279,7 @@ export function PropertyInfoClient({
       {/* Detail panel — key forces full remount on property switch to reset all local state */}
       <div className="flex-1 min-w-0">
         {selected
-          ? <DetailPanel key={selected.id} property={selected} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} />
+          ? <DetailPanel key={selected.id} property={selected} role={role} canEdit={canEdit} canComplete={canComplete} today={today} graceDays={graceDays} stayDefaults={stayDefaults} />
           : <p className="text-sm text-muted-foreground">Select a property</p>}
       </div>
     </div>
