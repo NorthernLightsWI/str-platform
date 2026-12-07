@@ -17,6 +17,7 @@ export type TaskCardProps = {
   lastGuestName    : string | null
   departureDate    : string          // YYYY-MM-DD
   checkoutISO      : string          // checkout moment (property's own time, America/Chicago)
+  waitingLabel?    : string | null   // e.g. "Waiting 3 days 2h" since checkout
   nextGuestName    : string | null
   nextArrivalDate  : string | null   // YYYY-MM-DD
   nextCheckinISO   : string | null   // check-in moment, target for the countdown
@@ -70,7 +71,7 @@ function fmtDate(ymd: string) {
 export function TaskCard(props: TaskCardProps) {
   const {
     propertyId, propertyName, city, state,
-    lastGuestName, departureDate, checkoutISO,
+    lastGuestName, departureDate, checkoutISO, waitingLabel,
     nextGuestName, nextArrivalDate, nextCheckinISO,
     lastBookingId,
     existingRecordId, existingNotes,
@@ -141,6 +142,9 @@ export function TaskCard(props: TaskCardProps) {
 
       {/* Info rows */}
       <div className="px-4 py-3 space-y-2">
+        {waitingLabel && (
+          <p data-testid="waiting" className="text-xs font-semibold text-red-500">{waitingLabel}</p>
+        )}
         <div className="flex items-center gap-2 text-sm">
           <User className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="text-muted-foreground min-w-0 truncate">

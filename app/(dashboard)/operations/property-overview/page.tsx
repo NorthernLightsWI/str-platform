@@ -40,7 +40,7 @@ export default async function PropertyOverviewPage() {
   const today    = localToday()
   const todayStr = toYMD(today)
 
-  const [{ data: propData }, { data: bkData }, { data: cleanData }, timesFor] = await Promise.all([
+  const [{ data: propData }, { data: bkData }, { data: cleanData }, { timesFor }] = await Promise.all([
     (supabase as any)
       .from("visible_properties")
       .select("id, external_name, internal_name, city, state, parent_property_id")

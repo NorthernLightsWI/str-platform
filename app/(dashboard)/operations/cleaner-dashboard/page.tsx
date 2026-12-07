@@ -1,179 +1,97 @@
 import { createClient } from "@/lib/supabase/server"
-import {
-  DashboardClient,
-  type CleaningTask,
-} from "@/components/operations/cleaner-dashboard/dashboard-client"
-import { todayLocal } from "@/lib/local-date"
-import { stayInstant } from "@/lib/stay-times"
+import { DashboardClient } from "@/components/operations/cleaner-dashboard/dashboard-client"
+import { addDays, todayLocal } from "@/lib/local-date"
+import { computeSchedule, LOOKBACK_DAYS, MAX_RANGE_DAYS } from "@/lib/cleaning-schedule"
 import { loadStayTimes } from "@/lib/stay-times-load"
 
-// ── Date helpers ──────────────────────────────────────────────────────────────
-
-// Today where the properties are (America/Chicago), held as midnight UTC so the plain-date helpers below work.
-function localToday() {
-  return new Date(todayLocal() + "T00:00:00Z")
-}
-
-function addDays(d: Date, n: number) {
-  return new Date(d.getTime() + n * 86_400_000)
-}
-
-function toYMD(d: Date) {
-  return d.toISOString().slice(0, 10)
-}
-
-// Monday of the current week
-function weekStart(d: Date) {
-  const day = d.getUTCDay()           // 0=Sun
-  const diff = day === 0 ? -6 : 1 - day
-  return addDays(d, diff)
-}
-
-function monthStart(d: Date) {
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1))
-}
-
-// ── Page ──────────────────────────────────────────────────────────────────────
+// Cleaner Dashboard: un-cleaned turnovers ("Needs attention") and upcoming checkouts.
+// Reads with the signed-in user's own access (visible_* views), as before; only the check-in/out
+// times come from the server-side loader, because cleaners cannot read property_operational_info.
+// If a main query fails the page says so; it never shows an empty list in place of an error.
 
 export default async function CleanerDashboardPage() {
   const supabase = await createClient()
+  const now      = new Date()
+  const today    = todayLocal(now)
 
-  const today      = localToday()
-  const todayStr   = toYMD(today)
-  const wkStart    = weekStart(today)
-  const moStart    = monthStart(today)
+  const [propRes, bkRes, cleanRes, progRes, times] = await Promise.all([
+    // All visible listings (inactive too) so a unit's listings are grouped; units with no active listing are dropped.
+    (supabase as any)
+      .from("visible_properties")
+      .select("id, external_name, internal_name, city, state, is_active, parent_property_id")
+      .order("external_name"),
 
-  const [{ data: propData }, { data: bkData }, { data: cleanData }, { data: inProgressData }, timesFor] =
-    await Promise.all([
-      (supabase as any)
-        .from("visible_properties")
-        .select("id, external_name, internal_name, city, state")
-        .eq("is_active", true)
-        .order("external_name"),
+    // Checkouts from the look-back window through the longest range, plus the next arrivals after them.
+    (supabase as any)
+      .from("visible_bookings")
+      .select("id, property_id, arrival, departure, guest_name, status")
+      .neq("is_block", true)
+      .neq("status", "cancelled")
+      .gte("departure", addDays(today, -LOOKBACK_DAYS))
+      .lte("arrival",   addDays(today, MAX_RANGE_DAYS + 365)),
 
-      // Covers: checkouts since start of month + next 60 days of arrivals
-      (supabase as any)
-        .from("visible_bookings")
-        .select("id, property_id, arrival, departure, guest_name, status")
-        .neq("is_block", true)
-        .neq("status", "cancelled")
-        .gte("departure", toYMD(moStart))
-        .lte("arrival",   toYMD(addDays(today, 60))),
+    // Completed cleanings since just before the look-back window ("already cleaned").
+    (supabase as any)
+      .from("visible_cleaning_records")
+      .select("id, property_id, booking_id, scheduled_date, completed_at, status")
+      .eq("status", "completed")
+      .gte("scheduled_date", addDays(today, -(LOOKBACK_DAYS + 1)))
+      .order("completed_at", { ascending: false }),
 
-      // Completed cleanings since start of month (to check "already cleaned")
-      (supabase as any)
-        .from("visible_cleaning_records")
-        .select("id, property_id, scheduled_date, completed_at, status")
-        .eq("status", "completed")
-        .gte("scheduled_date", toYMD(moStart))
-        .order("completed_at", { ascending: false }),
+    // In-progress records (carry notes forward into the card)
+    (supabase as any)
+      .from("visible_cleaning_records")
+      .select("id, property_id, notes")
+      .eq("status", "in_progress")
+      .gte("scheduled_date", addDays(today, -(LOOKBACK_DAYS + 1))),
 
-      // In-progress records (carry notes forward into the card)
-      (supabase as any)
-        .from("visible_cleaning_records")
-        .select("id, property_id, notes")
-        .eq("status", "in_progress")
-        .gte("scheduled_date", toYMD(addDays(today, -7))),
+    loadStayTimes(),
+  ])
 
-      // Each property's check-in / check-out times (app defaults when it has none)
-      loadStayTimes(),
-    ])
+  const failed = [
+    ["properties", propRes], ["bookings", bkRes], ["cleanings", cleanRes], ["cleanings in progress", progRes],
+  ].filter(([, r]) => !r || r.error) as [string, any][]
 
-  const properties: any[] = propData ?? []
-  const bookings:   any[] = bkData        ?? []
-  const cleanings:  any[] = cleanData     ?? []
-  const inProgress: any[] = inProgressData ?? []
-
-  // Index cleanings (most-recent first — query was ordered desc)
-  const cleanedProp = new Map<string, (typeof cleanings)[number]>()
-  for (const c of [...cleanings].reverse()) cleanedProp.set(c.property_id, c)
-
-  // Index in-progress records by property
-  const inProgProp = new Map<string, (typeof inProgress)[number]>()
-  for (const r of inProgress) inProgProp.set(r.property_id, r)
-
-  const tasks: CleaningTask[] = []
-
-  for (const p of properties) {
-    const pb = bookings.filter(b => b.property_id === p.id)
-
-    // Past bookings sorted by departure desc
-    const past = pb
-      .filter(b => b.departure <= todayStr)
-      .sort((a, b) => b.departure.localeCompare(a.departure))
-    const lastBooking = past[0] ?? null
-
-    if (!lastBooking) continue  // no past booking → skip
-
-    // This property's own check-in / check-out times, as moments in America/Chicago
-    const times      = timesFor(p.id)
-    const checkoutAt = stayInstant(lastBooking.departure, times.checkOut)
-
-    // Check if already cleaned after last checkout
-    const lastClean = cleanedProp.get(p.id)
-    if (lastClean) {
-      const cleanedAt = lastClean.completed_at ?? stayInstant(lastClean.scheduled_date, "23:59")
-      if (Date.parse(cleanedAt) > Date.parse(checkoutAt)) continue  // already cleaned → skip
-    }
-
-    // Determine period bucket
-    const dep = lastBooking.departure
-    let departurePeriod: CleaningTask["departurePeriod"]
-    if (dep === todayStr)                       departurePeriod = "today"
-    else if (dep >= toYMD(wkStart))             departurePeriod = "this_week"
-    else                                         departurePeriod = "this_month"
-
-    // Next upcoming arrival
-    const future = pb
-      .filter(b => b.arrival > todayStr)
-      .sort((a, b) => a.arrival.localeCompare(b.arrival))
-    const nextBooking = future[0] ?? null
-
-    // Check-in target: arrival date at this property's check-in time, America/Chicago
-    const nextCheckinISO = nextBooking
-      ? stayInstant(nextBooking.arrival, times.checkIn)
-      : null
-
-    const inProg = inProgProp.get(p.id) ?? null
-
-    tasks.push({
-      propertyId      : p.id,
-      propertyName    : p.internal_name || p.external_name,
-      city            : p.city,
-      state           : p.state,
-      lastGuestName   : lastBooking.guest_name ?? null,
-      departureDate   : lastBooking.departure,
-      checkoutISO     : checkoutAt,
-      nextGuestName   : nextBooking?.guest_name ?? null,
-      nextArrivalDate : nextBooking?.arrival    ?? null,
-      nextCheckinISO,
-      lastBookingId   : lastBooking.id,
-      existingRecordId: inProg?.id    ?? null,
-      existingNotes   : inProg?.notes ?? null,
-      departurePeriod,
+  let body: React.ReactNode
+  if (failed.length) {
+    const detail = failed.map(([what, r]) => `${what}: ${r?.error?.message ?? "no response"}`).join("; ")
+    console.error("[cleaner-dashboard] could not load:", detail)
+    body = (
+      <div role="alert" data-testid="dashboard-error" className="rounded-xl border border-destructive/40 bg-destructive/10 px-6 py-10 text-center">
+        <p className="text-sm font-semibold text-destructive">The cleaning list could not be loaded</p>
+        <p className="mt-1 text-xs text-muted-foreground">Could not read {failed.map(([what]) => what).join(", ")}. Reload the page; if it keeps happening, tell an admin.</p>
+      </div>
+    )
+  } else {
+    const { units, attention, upcoming } = computeSchedule({
+      props     : propRes.data ?? [],
+      bookings  : bkRes.data ?? [],
+      cleanings : cleanRes.data ?? [],
+      inProgress: progRes.data ?? [],
+      timesFor  : times.timesFor,
+      now, today,
     })
+    body = (
+      <DashboardClient
+        units={units.map(u => ({ id: u.id, name: u.name }))}
+        attention={attention}
+        upcoming={upcoming}
+        today={today}
+        nowISO={now.toISOString()}
+        timesWarning={times.error ? "Check-in/out times could not be loaded; showing the default 3:00 PM / 10:00 AM." : null}
+      />
+    )
   }
 
-  // Sort: tasks with soonest next arrival first (no arrival → end)
-  tasks.sort((a, b) => {
-    if (a.nextCheckinISO && b.nextCheckinISO) return a.nextCheckinISO.localeCompare(b.nextCheckinISO)
-    if (a.nextCheckinISO) return -1
-    if (b.nextCheckinISO) return  1
-    return a.propertyName.localeCompare(b.propertyName)
-  })
-
-  const totalNeeding = tasks.length
-
   return (
-    <div className="p-6 space-y-6 max-w-[1400px]">
+    <div className="p-4 md:p-6 space-y-6 max-w-[1400px]">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">Cleaner Dashboard</h1>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          {totalNeeding} {totalNeeding === 1 ? "property needs" : "properties need"} cleaning this month
+          Turnovers waiting for a clean, and upcoming checkouts. Times are Central.
         </p>
       </div>
-
-      <DashboardClient tasks={tasks} />
+      {body}
     </div>
   )
 }
