@@ -235,6 +235,28 @@ export async function fetchBookings(
   return all
 }
 
+// Every record (all types and statuses) whose stay touches [fromDate, toDate]: departs on or after fromDate and
+// arrives on or before toDate (OwnerRez's documented from/to filters). Used by the daily missing-bookings check.
+export async function fetchBookingsInWindow(
+  creds       : OwnerRezCredentials,
+  propertyIds : string[],
+  fromDate    : string,   // YYYY-MM-DD
+  toDate      : string,   // YYYY-MM-DD
+  options     : PagingOptions = {},
+): Promise<OwnerRezBooking[]> {
+  const all: OwnerRezBooking[] = []
+  for (let i = 0; i < propertyIds.length; i += BOOKING_BATCH_SIZE) {
+    if (i > 0 && (options.delayMs ?? 500) > 0) await sleep(options.delayMs ?? 500)
+    const batch = propertyIds.slice(i, i + BOOKING_BATCH_SIZE)
+    all.push(...await fetchAllPages<OwnerRezBooking>(creds, "/bookings", {
+      property_ids : batch.join(","),
+      from         : fromDate,
+      to           : toDate,
+    }, options))
+  }
+  return all
+}
+
 // ── Reviews ────────────────────────────────────────────────────────────────
 // Same next_page_url paging as every other list: a page limit, a repeating-link guard, and a 429 stops
 // the run (OwnerRez rejects offset/page_num paging and unknown parameters from 2027-01-05).

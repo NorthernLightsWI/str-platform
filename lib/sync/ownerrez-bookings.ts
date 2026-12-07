@@ -170,6 +170,36 @@ export function bookingsSince(lastSuccessStartedAt: string | null | undefined): 
   return new Date(t - SYNC_OVERLAP_MS).toISOString()
 }
 
+// ── Overlap guard ───────────────────────────────────────────────────────────
+
+// A run still 'running' after this long is treated as crashed: it no longer blocks the next run.
+export const SYNC_STALE_MS = 10 * 60 * 1000
+
+/** Postgres unique violation: another run holds the one 'running' slot (sync_log_one_running_ownerrez). */
+export function isAlreadyRunning(err: unknown): boolean {
+  return !!err && typeof err === "object" && (err as { code?: unknown }).code === "23505"
+}
+
+// ── Missing bookings (report only) ──────────────────────────────────────────
+// OwnerRez does not list a booking that was deleted (as opposed to cancelled), so an incremental sync
+// never hears about it. Once a day the upcoming window is read in full and compared with ours.
+// Nothing is changed or deleted: the result is only written to sync_log for a person to look at.
+
+export const MISSING_CHECK_TYPE     = "ownerrez_missing_check"
+export const MISSING_CHECK_EVERY_MS = 20 * 60 * 60 * 1000   // about once a day
+export const MISSING_CHECK_DAYS     = 365
+
+export type OurBooking = { id: string; ownerrez_id: string | null; property_id: string; arrival: string; departure: string; status: string | null; is_block?: boolean | null }
+
+/** Our live bookings in the window that OwnerRez no longer has at all (under any status or type). */
+export function missingFromOwnerRez(ours: OurBooking[], theirIds: Iterable<string | number>, fromDate: string, toDate: string): OurBooking[] {
+  const theirs = new Set([...theirIds].map(String))
+  return ours
+    .filter(b => b.ownerrez_id && !b.is_block && b.status !== "cancelled" && b.departure >= fromDate && b.arrival <= toDate)
+    .filter(b => !theirs.has(String(b.ownerrez_id)))
+    .sort((a, b) => a.arrival.localeCompare(b.arrival))
+}
+
 // ── Insert / update plan (backfill) ─────────────────────────────────────────
 
 function canonical(v: unknown): string {

@@ -91,7 +91,7 @@ async function database() {
     CREATE TABLE storage.buckets (id text PRIMARY KEY, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
     CREATE TABLE storage.objects (id uuid, bucket_id text, name text, owner uuid);
     GRANT USAGE ON SCHEMA public, auth TO anon, authenticated, service_role;`)
-  for (const f of readdirSync(MIGS).filter(x => x.endsWith(".sql") && !x.includes("thermostat_scheduler")).sort())
+  for (const f of readdirSync(MIGS).filter(x => x.endsWith(".sql") && !/thermostat_scheduler|ownerrez_sync_schedule/.test(x)).sort())
     await db.exec(readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, ""))
 
   const one = async (sql: string, args: unknown[] = []) => (await db.query(sql, args)).rows[0] as any

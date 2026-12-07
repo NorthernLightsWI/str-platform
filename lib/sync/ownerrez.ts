@@ -2,15 +2,22 @@ import { createAdminClient } from "@/lib/supabase/admin"
 import {
   fetchProperties,
   fetchBookings,
+  fetchBookingsInWindow,
   type OwnerRezCredentials,
 } from "@/lib/integrations/ownerrez"
-import { bookingsSince, mapBookings, type SkipReason } from "@/lib/sync/ownerrez-bookings"
+import {
+  bookingsSince, isAlreadyRunning, mapBookings, missingFromOwnerRez, MISSING_CHECK_DAYS, MISSING_CHECK_EVERY_MS,
+  MISSING_CHECK_TYPE, SYNC_STALE_MS, type OurBooking, type SkipReason,
+} from "@/lib/sync/ownerrez-bookings"
+import { addDays, todayLocal } from "@/lib/local-date"
 
 // ── Core sync function ────────────────────────────────────────────────────────
 
 export type SyncResult = {
   propertiesSynced : number
   bookingsSynced   : number
+  skipped?         : true      // another run was in progress; nothing was read or written
+  missingCheck?    : { missing: number } | { error: string }
 }
 
 export async function runOwnerRezSync(): Promise<SyncResult> {
@@ -65,12 +72,32 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
     .maybeSingle()
   const bookingsSinceUtc = bookingsSince(lastOk?.started_at)
 
-  // Open sync log entry
-  const { data: syncEntry } = await supabase
+  // Overlap guard. A run left 'running' for over 10 minutes crashed: close it so it cannot block forever.
+  await supabase
+    .from("sync_log")
+    .update({ status: "error", error_message: "abandoned: no finish within 10 minutes", completed_at: new Date().toISOString() })
+    .eq("sync_type", "full")
+    .eq("status", "running")
+    .lt("started_at", new Date(Date.parse(startedAt) - SYNC_STALE_MS).toISOString())
+
+  // Open sync log entry. The database allows one running OwnerRez sync (sync_log_one_running_ownerrez),
+  // so two runs that start together cannot both get here; the other one is recorded as skipped.
+  const { data: syncEntry, error: openErr } = await supabase
     .from("sync_log")
     .insert({ sync_type: "full", status: "running", started_at: startedAt })
     .select("id")
     .single()
+
+  if (openErr) {
+    if (isAlreadyRunning(openErr)) {
+      await supabase.from("sync_log").insert({
+        sync_type: "full", status: "skipped", started_at: startedAt, completed_at: new Date().toISOString(),
+        records_synced: 0, records_failed: 0, metadata: { reason: "another sync was running" },
+      })
+      return { propertiesSynced: 0, bookingsSynced: 0, skipped: true }
+    }
+    throw new Error(`could not open the sync log entry: ${openErr.message}`)
+  }
 
   const syncId = syncEntry?.id
   let propertiesSynced = 0
@@ -144,7 +171,10 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
         .eq("id", syncId)
     }
 
-    return { propertiesSynced, bookingsSynced }
+    // Once a day: bookings we have that OwnerRez no longer lists (deleted there). Report only.
+    const missingCheck = await maybeCheckMissing(supabase, creds, orPropertyIds)
+
+    return { propertiesSynced, bookingsSynced, ...(missingCheck ? { missingCheck } : {}) }
 
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -163,5 +193,55 @@ export async function runOwnerRezSync(): Promise<SyncResult> {
     }
 
     throw err
+  }
+}
+
+// ── Daily missing-bookings check (report only) ────────────────────────────────
+// Reads the next year of stays from OwnerRez (all statuses and types) and lists our live bookings it no
+// longer has. Writes one sync_log row (type ownerrez_missing_check) and nothing else: no booking is
+// changed or deleted. A failure here is logged on that row and never fails the sync.
+async function maybeCheckMissing(
+  supabase     : ReturnType<typeof createAdminClient>,
+  creds        : OwnerRezCredentials,
+  orPropertyIds: string[],
+): Promise<{ missing: number } | { error: string } | null> {
+  const { data: recent } = await supabase
+    .from("sync_log")
+    .select("id")
+    .eq("sync_type", MISSING_CHECK_TYPE)
+    .gte("created_at", new Date(Date.now() - MISSING_CHECK_EVERY_MS).toISOString())
+    .limit(1)
+  if ((recent ?? []).length > 0) return null
+
+  const startedAt = new Date().toISOString()
+  const fromDate  = todayLocal()
+  const toDate    = addDays(fromDate, MISSING_CHECK_DAYS)
+  try {
+    const theirs = await fetchBookingsInWindow(creds, orPropertyIds, fromDate, toDate)
+    const { data: ours, error } = await supabase
+      .from("bookings")
+      .select("id, ownerrez_id, property_id, arrival, departure, status, is_block")
+      .not("ownerrez_id", "is", null)
+      .gte("departure", fromDate)
+      .lte("arrival", toDate)
+    if (error) throw error
+    const missing = missingFromOwnerRez((ours ?? []) as OurBooking[], theirs.map(b => b.id), fromDate, toDate)
+    await supabase.from("sync_log").insert({
+      sync_type: MISSING_CHECK_TYPE, status: "success", started_at: startedAt, completed_at: new Date().toISOString(),
+      records_synced: theirs.length, records_failed: missing.length,
+      metadata: {
+        window : { from: fromDate, to: toDate },
+        missing: missing.map(b => ({ booking_id: b.id, ownerrez_id: b.ownerrez_id, property_id: b.property_id, arrival: b.arrival, departure: b.departure, status: b.status })),
+      },
+    })
+    if (missing.length) console.warn(`[ownerrez-sync] ${missing.length} booking(s) in our database are no longer in OwnerRez; see sync_log ${MISSING_CHECK_TYPE}`)
+    return { missing: missing.length }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.error("[ownerrez-sync] missing-bookings check failed:", message)
+    await supabase.from("sync_log").insert({
+      sync_type: MISSING_CHECK_TYPE, status: "error", error_message: message, started_at: startedAt, completed_at: new Date().toISOString(),
+    })
+    return { error: message }
   }
 }
