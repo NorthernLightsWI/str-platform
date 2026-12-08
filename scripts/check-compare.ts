@@ -193,7 +193,7 @@ function adminGate() {
   const gate = page.indexOf("if (!canViewFinancials(profile?.role)) redirect(")
   check("page: role checked on the server before any data is read", true, gate > 0 && gate < page.indexOf("createAdminClient()") && gate < page.indexOf("loadExpenseData("))
   check("page: signed-out users go to login", true, /if \(!user\) redirect\("\/login"\)/.test(page))
-  check("page: reads only visible_* views", "visible_bookings,visible_properties", [...page.matchAll(/\.from\("([a-z_]+)"\)/g)].map(m => m[1]).filter(t => t !== "profiles").join())
+  check("page: reads only visible_* views", "visible_booking_overrides,visible_bookings,visible_properties", [...page.matchAll(/\.from\("([a-z_]+)"\)/g)].map(m => m[1]).filter(t => t !== "profiles").join())
   check("page: expenses read with the user's own session (admin-only RLS)", true, /loadExpenseData\(supabase\)/.test(page))
   const nav = readFileSync(join(ROOT, "components/sidebar.tsx"), "utf8")
   const adminList = nav.slice(nav.indexOf("const ADMIN_ITEMS"), nav.indexOf("const OPS_ITEMS"))

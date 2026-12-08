@@ -12,6 +12,8 @@
 // Expenses   = summarizeExpenses (lib/expense-totals.ts, the same math as getExpenseSummary): duplex split, short-term share.
 //              Year views select by spreadsheet year (source_year), month views by expense_date.
 // Profit     = revenue - core expenses (- channel fees when that switch is on). Additional expenses are never in profit.
+// Long-term tenants = bookings flagged is_long_term (booking_overrides). Left out of revenue, nights, ADR, channel fees
+//              and occupancy unless includeLongTerm is on; their nights are also taken out of the available nights.
 
 import { addDays, daysBetween } from "./local-date"
 import { summarizeExpenses, type ExpenseBuilding, type GroupTotals, type ProfitGroup, type UnitScope } from "./expense-totals"
@@ -36,7 +38,10 @@ export type CompareBooking = {
   tax_total    : number | null
   host_fees    : number | null
   kept_revenue : number | null
+  long_term?   : boolean        // flagged as a long-term tenant (booking_overrides.is_long_term)
 }
+
+export type MetricsOptions = { includeLongTerm?: boolean }
 
 const isGuestBooking = (b: CompareBooking) => b.booking_type === "booking" && !b.is_block
 export const countsAsRevenue = (b: CompareBooking) => isGuestBooking(b) && b.status === "confirmed"
@@ -190,6 +195,8 @@ export type UnitMetrics = {
   keptRevenue         : number
   bookings            : number
   bookingsWithoutTax  : number
+  excludedStays       : number   // long-term stays left out in this period
+  excludedNights      : number   // their nights, also taken out of availableNights
   coreExpenses        : number
   additionalExpenses  : number
   coreByCategory      : CategoryAmount[]
@@ -220,16 +227,21 @@ export function unitMetrics(
   building : ExpenseBuilding | null,
   period   : Period,
   basis    : CompareMode,
+  options  : MetricsOptions = {},
 ): UnitMetrics {
   const members = new Set(unit.memberIds)
   const nightsSet = new Set<string>()
-  let revenue = 0, fees = 0, kept = 0, count = 0, noTax = 0
+  const leaseNights = new Set<string>()
+  let revenue = 0, fees = 0, kept = 0, count = 0, noTax = 0, excluded = 0
   for (const b of bookings) {
     if (!members.has(b.property_id)) continue
     const n = nightsInPeriod(b, period.start, period.end)
     if (n <= 0) continue
     const share = n / stayNights(b)
-    if (countsAsRevenue(b)) {
+    if (countsAsRevenue(b) && b.long_term && !options.includeLongTerm) {
+      excluded++
+      for (let d = b.arrival > period.start ? b.arrival : period.start; d < b.departure && d <= period.end; d = addDays(d, 1)) leaseNights.add(d)
+    } else if (countsAsRevenue(b)) {
       const r = exTaxRevenue(b)
       revenue += r.amount * share
       fees    += Number(b.host_fees ?? 0) * share
@@ -247,7 +259,10 @@ export function unitMetrics(
     const from = unit.openFrom > period.start ? unit.openFrom : period.start
     const to   = unit.openUntil && unit.openUntil < period.end ? unit.openUntil : period.end
     available  = Math.max(0, daysBetween(from, to) + 1)
+    // A leased night was never available for short-term guests (unless a guest stay also covers it).
+    for (const d of leaseNights) if (d >= from && d <= to && !nightsSet.has(d)) available--
   }
+  const excludedNights = [...leaseNights].filter(d => !nightsSet.has(d)).length
 
   let core = 0, additional = 0, cats: CategoryAmount[] = []
   const mine = building && unit.building && unit.scope ? expensesInPeriod(expenses.filter(e => e.building === unit.building), period, basis) : []
@@ -265,6 +280,7 @@ export function unitMetrics(
     occupancy: count > 0 && available > 0 ? Math.min(100, (nights / available) * 100) : null,
     adr: nights > 0 ? round2(revenue / nights) : null,
     channelFees: round2(fees), keptRevenue: round2(kept), bookings: count, bookingsWithoutTax: noTax,
+    excludedStays: excluded, excludedNights,
     coreExpenses: core, additionalExpenses: additional, coreByCategory: cats,
   }
 }
@@ -294,6 +310,7 @@ export function portfolioMetrics(list: UnitMetrics[]): PortfolioMetrics {
     adr: nights > 0 ? round2(revenue / nights) : null,
     channelFees: sum(m => m.channelFees), keptRevenue: sum(m => m.keptRevenue),
     bookings: withData.reduce((t, m) => t + m.bookings, 0), bookingsWithoutTax: withData.reduce((t, m) => t + m.bookingsWithoutTax, 0),
+    excludedStays: list.reduce((t, m) => t + m.excludedStays, 0), excludedNights: list.reduce((t, m) => t + m.excludedNights, 0),
     coreExpenses: sum(m => m.coreExpenses), additionalExpenses: sum(m => m.additionalExpenses),
   }
 }
@@ -351,8 +368,9 @@ export function monthsOfPeriod(period: Period): (Period | null)[] {
 // Month by month for one unit and one compared period. Expenses go by expense date here.
 export function unitMonthly(
   unit: CompareUnit, bookings: CompareBooking[], expenses: ExpenseInputRow[], building: ExpenseBuilding | null, period: Period,
+  options: MetricsOptions = {},
 ): (UnitMetrics | null)[] {
-  return monthsOfPeriod(period).map(p => (p ? unitMetrics(unit, bookings, expenses, building, p, "month") : null))
+  return monthsOfPeriod(period).map(p => (p ? unitMetrics(unit, bookings, expenses, building, p, "month", options) : null))
 }
 
 // ── Captions ────────────────────────────────────────────────────────────────

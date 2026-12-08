@@ -139,6 +139,8 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
   const [compareYear, setCompareYear] = useState(thisYear - 1)
   const [month, setMonth]             = useState(thisMonth)
   const [subtractFees, setSubtractFees] = useState(false)
+  const [includeLongTerm, setIncludeLongTerm] = useState(false)   // long-term tenants (booking_overrides) left out by default
+  const [showInactive, setShowInactive]       = useState(true)
   const [selected, setSelected]       = useState<string | null>(null)
   const topRef = useRef<HTMLDivElement>(null)
 
@@ -153,11 +155,14 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
     const building = unit.building ? buildingOf.get(unit.building) ?? null : null
     return {
       unit, building,
-      cur : unitMetrics(unit, bookings, expenses, building, cmp.current,  mode),
-      prev: unitMetrics(unit, bookings, expenses, building, cmp.previous, mode),
+      cur : unitMetrics(unit, bookings, expenses, building, cmp.current,  mode, { includeLongTerm }),
+      prev: unitMetrics(unit, bookings, expenses, building, cmp.previous, mode, { includeLongTerm }),
     }
-  // Active units always; inactive ones only when they had bookings in one of the two periods.
-  }).filter(r => r.unit.active || r.cur.hasBookings || r.prev.hasBookings), [units, buildingOf, bookings, expenses, cmp, mode])
+  // Active units always; inactive ones only when they had bookings in one of the two periods, and only while
+  // "Show inactive units" is on. The portfolio totals cover exactly the units listed.
+  }).filter(r => r.unit.active || (showInactive && (r.cur.hasBookings || r.prev.hasBookings))),
+  [units, buildingOf, bookings, expenses, cmp, mode, includeLongTerm, showInactive])
+  const excludedStays = rows.reduce((t, r) => t + r.cur.excludedStays + r.prev.excludedStays, 0)
 
   const pCur  = portfolioMetrics(rows.map(r => r.cur))
   const pPrev = portfolioMetrics(rows.map(r => r.prev))
@@ -203,6 +208,14 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
           <input type="checkbox" checked={subtractFees} onChange={e => setSubtractFees(e.target.checked)} className="size-4 accent-primary" />
           Subtract channel fees
         </label>
+        <label className="flex items-center gap-2 text-sm text-muted-foreground cursor-pointer select-none">
+          <input type="checkbox" data-testid="include-long-term" checked={includeLongTerm} onChange={e => setIncludeLongTerm(e.target.checked)} className="size-4 accent-primary" />
+          Include long-term tenants
+        </label>
+        <label className="flex items-center gap-2 text-sm text-muted-foreground cursor-pointer select-none">
+          <input type="checkbox" data-testid="show-inactive" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} className="size-4 accent-primary" />
+          Show inactive units
+        </label>
       </div>
 
       {/* What is being compared, in plain words, right under the selectors */}
@@ -215,6 +228,11 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
         {(noTax[0] > 0 || noTax[1] > 0) && (
           <p>{noTax[0]} booking{noTax[0] === 1 ? "" : "s"} in {label(cmp.current)} and {noTax[1]} in {label(cmp.previous)} without tax detail (counted at their full amount).</p>
         )}
+        {!includeLongTerm && excludedStays > 0 && (
+          <p data-testid="long-term-note">
+            {excludedStays} long-term stay{excludedStays === 1 ? "" : "s"} excluded (revenue, nights and available nights). Turn on “Include long-term tenants” to count {excludedStays === 1 ? "it" : "them"}.
+          </p>
+        )}
       </div>
 
       {detail ? (
@@ -224,7 +242,7 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
             <ArrowLeft className="size-4" /> Back to all units
           </button>
           <UnitDetail row={detail} bookings={bookings} expenses={expenses} periods={[cmp.current, cmp.previous]} caption={caption}
-            curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} subtractFees={subtractFees} notes={notes(detail)} />
+            curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} subtractFees={subtractFees} notes={notes(detail)} includeLongTerm={includeLongTerm} />
         </>
       ) : (
         <>
@@ -296,9 +314,9 @@ const CHART_METRICS: { value: ChartMetric; label: string }[] = [
   { value: "revenue", label: "Revenue" }, { value: "nights", label: "Nights" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Profit" },
 ]
 
-function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes }: {
+function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes, includeLongTerm }: {
   row: UnitRow; bookings: CompareBooking[]; expenses: ExpenseInputRow[]; periods: [Period, Period]; caption: string
-  curLabel: string; prevLabel: string; subtractFees: boolean; notes: string[]
+  curLabel: string; prevLabel: string; subtractFees: boolean; notes: string[]; includeLongTerm: boolean
 }) {
   const [metric, setMetric] = useState<ChartMetric>("revenue")
   const hasMap = !!row.building
@@ -309,9 +327,9 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
 
   // Month by month for both compared periods, each clipped to its period, expenses by expense date.
   const monthly = useMemo(() => ({
-    a: unitMonthly(row.unit, bookings, expenses, row.building, pA),
-    b: unitMonthly(row.unit, bookings, expenses, row.building, pB),
-  }), [row, bookings, expenses, pA, pB])
+    a: unitMonthly(row.unit, bookings, expenses, row.building, pA, { includeLongTerm }),
+    b: unitMonthly(row.unit, bookings, expenses, row.building, pB, { includeLongTerm }),
+  }), [row, bookings, expenses, pA, pB, includeLongTerm])
 
   const pick = (m: UnitMetrics | null): number | null => {
     if (!m) return null

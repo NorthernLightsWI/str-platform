@@ -17,18 +17,28 @@ export default async function ComparePage() {
 
   const admin = createAdminClient() as any
 
+  // Long-term tenant flags (booking_overrides, set in the app; the sync never touches them). If they cannot be
+  // read (for example before the migration is applied) the page still works, with nothing flagged.
+  const longTerm = new Set<string>()
+  {
+    const { data, error } = await admin.from("visible_booking_overrides").select("booking_id").eq("is_long_term", true)
+    if (error) console.error("[compare] could not read long-term flags, none applied:", error.message)
+    for (const o of data ?? []) longTerm.add(o.booking_id)
+  }
+
   // visible_* views: hidden listings (and their bookings) never reach this page. Inactive ones are kept for history.
   const bookings: CompareBooking[] = []
   for (let offset = 0; ; offset += 1000) {
     const { data, error } = await admin
       .from("visible_bookings")
-      .select("property_id, arrival, departure, status, booking_type, is_block, total_amount, tax_total, host_fees, kept_revenue")
+      .select("id, property_id, arrival, departure, status, booking_type, is_block, total_amount, tax_total, host_fees, kept_revenue")
       .in("status", ["confirmed", "cancelled"])
       .order("arrival").order("id")
       .range(offset, offset + 999)
     if (error) throw new Error(`Could not read bookings: ${error.message}`)
-    bookings.push(...(data ?? []).map((b: any) => ({
+    bookings.push(...(data ?? []).map(({ id, ...b }: any) => ({
       ...b,
+      long_term    : longTerm.has(id),
       total_amount : b.total_amount == null ? null : Number(b.total_amount),
       tax_total    : b.tax_total    == null ? null : Number(b.tax_total),
       host_fees    : b.host_fees    == null ? null : Number(b.host_fees),
