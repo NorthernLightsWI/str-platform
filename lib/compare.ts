@@ -11,7 +11,8 @@
 // Kept revenue = kept_revenue of cancelled guest bookings, spread over the stay's would-be nights. Never revenue or nights.
 // Expenses   = summarizeExpenses (lib/expense-totals.ts, the same math as getExpenseSummary): duplex split, short-term share.
 //              Year views select by spreadsheet year (source_year), month views by expense_date.
-// Profit     = revenue - core expenses (- channel fees when that switch is on). Additional expenses are never in profit.
+// Profit     = revenue - core expenses (- channel fees when that switch is on). Extra expenses (profit_group 'additional',
+//              e.g. furniture and decor, repairs) are never in profit.
 // Long-term tenants = bookings flagged is_long_term (booking_overrides). Left out of revenue, nights, ADR, channel fees
 //              and occupancy unless includeLongTerm is on; their nights are also taken out of the available nights.
 
@@ -200,6 +201,7 @@ export type UnitMetrics = {
   coreExpenses        : number
   additionalExpenses  : number
   coreByCategory      : CategoryAmount[]
+  extraByCategory     : CategoryAmount[]   // extra (profit_group 'additional') expenses, never in profit
 }
 
 export type ExpenseInputRow = { building: string; expense_date: string; source_year: number | null; amount: number | string; category: string; profit_group: ProfitGroup; unit_scope: UnitScope }
@@ -264,13 +266,14 @@ export function unitMetrics(
   }
   const excludedNights = [...leaseNights].filter(d => !nightsSet.has(d)).length
 
-  let core = 0, additional = 0, cats: CategoryAmount[] = []
+  let core = 0, additional = 0, cats: CategoryAmount[] = [], extraCats: CategoryAmount[] = []
   const mine = building && unit.building && unit.scope ? expensesInPeriod(expenses.filter(e => e.building === unit.building), period, basis) : []
   if (building && unit.scope && mine.length) {
     const s = summarizeExpenses(mine, building, period.start, period.end)
     core       = unitExpenseShare(s.core, unit.scope)
     additional = unitExpenseShare(s.additional, unit.scope)
     cats = s.core.byCategory.map(c => ({ category: c.category, amount: unitExpenseShare(c, unit.scope!) })).filter(c => c.amount !== 0)
+    extraCats = s.additional.byCategory.map(c => ({ category: c.category, amount: unitExpenseShare(c, unit.scope!) })).filter(c => c.amount !== 0)
   }
 
   const nights = nightsSet.size
@@ -281,7 +284,7 @@ export function unitMetrics(
     adr: nights > 0 ? round2(revenue / nights) : null,
     channelFees: round2(fees), keptRevenue: round2(kept), bookings: count, bookingsWithoutTax: noTax,
     excludedStays: excluded, excludedNights,
-    coreExpenses: core, additionalExpenses: additional, coreByCategory: cats,
+    coreExpenses: core, additionalExpenses: additional, coreByCategory: cats, extraByCategory: extraCats,
   }
 }
 
@@ -291,7 +294,7 @@ export function unitProfit(m: UnitMetrics, hasExpenseMapping: boolean, subtractC
   return round2(m.revenue - m.coreExpenses - (subtractChannelFees ? m.channelFees : 0))
 }
 
-export type PortfolioMetrics = Omit<UnitMetrics, "coreByCategory"> & { units: number }
+export type PortfolioMetrics = Omit<UnitMetrics, "coreByCategory" | "extraByCategory"> & { units: number }
 
 // Units with no data in the period add nothing (their available nights included), so occupancy only covers
 // units that were operating and booked.

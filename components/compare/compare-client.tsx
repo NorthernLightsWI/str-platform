@@ -7,9 +7,11 @@ import { cn } from "@/lib/utils"
 import {
   buildUnits, CELL_EXPLANATION, change, comparePeriods, periodCaption, portfolioMetrics, portfolioProfit, unitMetrics, unitMonthly, unitProfit,
   type CompareBooking, type CompareMode, type CompareProperty, type CompareUnit, type ExpenseInputRow, type MetricKey,
-  type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
+  type CategoryAmount, type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
 } from "@/lib/compare"
 
+// Display names for expense categories (the stored names stay as imported).
+const CATEGORY_LABEL: Record<string, string> = { "Furnishings & Decor": "Furniture & decor" }
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 const usd  = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 })
@@ -25,7 +27,7 @@ const ROWS: Row[] = [
   { key: "channelFees",        label: "Channel fees",        fmt: usd,                         diffFmt: usdS },
   { key: "coreExpenses",       label: "Core expenses",       fmt: usd,                         diffFmt: usdS },
   { key: "profit",             label: "Profit",              fmt: usd,                         diffFmt: usdS },
-  { key: "additionalExpenses", label: "Additional expenses", fmt: usd,                         diffFmt: usdS },
+  { key: "additionalExpenses", label: "Extra expenses",      fmt: usd,                         diffFmt: usdS },
   { key: "keptRevenue",        label: "Kept revenue (cancelled)", fmt: usd,                    diffFmt: usdS },
 ]
 
@@ -223,7 +225,7 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
         <p className="text-sm font-medium text-foreground">{caption}</p>
         <p>
           Revenue excludes tax and is counted by night stayed. {cmp.expenseBasis}. Profit = revenue − core expenses
-          {subtractFees ? " − channel fees" : ""}; additional expenses and kept revenue are never in profit.
+          {subtractFees ? " − channel fees" : ""}; extra expenses (furniture and decor, repairs and other one-offs) and kept revenue are never in profit.
         </p>
         {(noTax[0] > 0 || noTax[1] > 0) && (
           <p>{noTax[0]} booking{noTax[0] === 1 ? "" : "s"} in {label(cmp.current)} and {noTax[1]} in {label(cmp.previous)} without tax detail (counted at their full amount).</p>
@@ -342,14 +344,36 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
   const total = (k: string) => { const v = series.map(s => s[k] as number | null).filter((x): x is number => x != null); return v.length ? v.reduce((t, x) => t + x, 0) : null }
   const fmt = (v: number | null) => (v == null ? <NoData /> : metric === "nights" ? num(v) : usd(v))
 
-  const cats = useMemo(() => {
-    const names = [...new Set([...row.cur.coreByCategory, ...row.prev.coreByCategory].map(c => c.category))].sort()
-    return names.map(n => ({
-      category: n,
-      a: row.cur.coreByCategory.find(c => c.category === n)?.amount ?? null,
-      b: row.prev.coreByCategory.find(c => c.category === n)?.amount ?? null,
-    }))
-  }, [row])
+  const categoryTable = (title: string, testId: string, pickList: (m: UnitMetrics) => CategoryAmount[], key: "coreExpenses" | "additionalExpenses") => {
+    const names = [...new Set([...pickList(row.cur), ...pickList(row.prev)].map(c => c.category))].sort()
+    const cats = names.map(n => ({ category: n, a: pickList(row.cur).find(c => c.category === n)?.amount ?? null, b: pickList(row.prev).find(c => c.category === n)?.amount ?? null }))
+    return (
+      <>
+        <h3 className="mt-5 mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h3>
+        {cats.length === 0 ? <NoData /> : (
+          <table className="w-full text-sm" data-testid={testId}>
+            <thead><tr className="border-b border-border text-xs text-muted-foreground">
+              <th className="py-1.5 pr-4 text-left font-medium">Category</th>
+              <th className="py-1.5 px-3 text-right font-medium">{curLabel}</th>
+              <th className="py-1.5 px-3 text-right font-medium">{prevLabel}</th>
+              <th className="py-1.5 pl-3 text-right font-medium">Change</th>
+            </tr></thead>
+            <tbody>{cats.map(c => {
+              const ch = change(c.a ?? (row.cur.hasExpenses ? 0 : null), c.b ?? (row.prev.hasExpenses ? 0 : null), key)
+              return (
+                <tr key={c.category} data-category={c.category} className="border-b border-border/50 last:border-0">
+                  <td className="py-1.5 pr-4">{CATEGORY_LABEL[c.category] ?? c.category}</td>
+                  <td className="py-1.5 px-3 text-right tabular-nums">{c.a == null ? (row.cur.hasExpenses ? usd(0) : <NoData />) : usd(c.a)}</td>
+                  <td className="py-1.5 px-3 text-right tabular-nums">{c.b == null ? (row.prev.hasExpenses ? usd(0) : <NoData />) : usd(c.b)}</td>
+                  <td className={cn("py-1.5 pl-3 text-right tabular-nums", TONE[ch.tone])}>{ch.diff == null ? "—" : usdS(ch.diff)}</td>
+                </tr>
+              )
+            })}</tbody>
+          </table>
+        )}
+      </>
+    )
+  }
 
   return (
     <Card testId="unit-detail" title={<>{row.unit.name}{!row.unit.active && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">inactive</span>}</>}
@@ -358,28 +382,8 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
         <div>
           <MetricTable cur={row.cur} prev={row.prev} curProfit={unitProfit(row.cur, hasMap, subtractFees)} prevProfit={unitProfit(row.prev, hasMap, subtractFees)}
             hasMapping={hasMap} curLabel={curLabel} prevLabel={prevLabel} />
-          <h3 className="mt-5 mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Core expenses by category</h3>
-          {cats.length === 0 ? <NoData /> : (
-            <table className="w-full text-sm" data-testid="core-categories">
-              <thead><tr className="border-b border-border text-xs text-muted-foreground">
-                <th className="py-1.5 pr-4 text-left font-medium">Category</th>
-                <th className="py-1.5 px-3 text-right font-medium">{curLabel}</th>
-                <th className="py-1.5 px-3 text-right font-medium">{prevLabel}</th>
-                <th className="py-1.5 pl-3 text-right font-medium">Change</th>
-              </tr></thead>
-              <tbody>{cats.map(c => {
-                const ch = change(c.a ?? (row.cur.hasExpenses ? 0 : null), c.b ?? (row.prev.hasExpenses ? 0 : null), "coreExpenses")
-                return (
-                  <tr key={c.category} className="border-b border-border/50 last:border-0">
-                    <td className="py-1.5 pr-4">{c.category}</td>
-                    <td className="py-1.5 px-3 text-right tabular-nums">{c.a == null ? (row.cur.hasExpenses ? usd(0) : <NoData />) : usd(c.a)}</td>
-                    <td className="py-1.5 px-3 text-right tabular-nums">{c.b == null ? (row.prev.hasExpenses ? usd(0) : <NoData />) : usd(c.b)}</td>
-                    <td className={cn("py-1.5 pl-3 text-right tabular-nums", TONE[ch.tone])}>{ch.diff == null ? "—" : usdS(ch.diff)}</td>
-                  </tr>
-                )
-              })}</tbody>
-            </table>
-          )}
+          {categoryTable("Core expenses by category", "core-categories", m => m.coreByCategory, "coreExpenses")}
+          {categoryTable("Extra expenses by category (never in profit)", "extra-categories", m => m.extraByCategory, "additionalExpenses")}
         </div>
         <div>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
