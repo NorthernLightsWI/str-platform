@@ -55,9 +55,18 @@ function query(sql: string, readOnly: boolean): any[] {
   const dir = mkdtempSync(join(tmpdir(), "flag-"))
   try {
     writeFileSync(join(dir, "q.sql"), sql)
-    const out = execSync(`npx --yes supabase@3.4.0 db query ${readOnly ? "--read-only " : ""}--remote=${PROJECT} --file "${join(dir, "q.sql")}"`,
-      { cwd: ROOT, stdio: ["ignore", "pipe", "inherit"] }).toString()
-    return JSON.parse(out.slice(out.indexOf("{"))).rows
+    // The write is confirmed by running the script with --apply; the CLI needs --yes to accept it non-interactively.
+    let out: string
+    try {
+      out = execSync(`npx --yes supabase@3.4.0 db query ${readOnly ? "--read-only" : "--yes"} --remote=${PROJECT} --file "${join(dir, "q.sql")}"`,
+        { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] }).toString()
+    } catch (e: any) {
+      const text = String(e?.stdout ?? "") || String(e?.stderr ?? "")
+      throw new Error(`database ${readOnly ? "read" : "write"} failed: ${text.slice(text.indexOf("{")).slice(0, 600) || e?.message}`)
+    }
+    const parsed = JSON.parse(out.slice(out.indexOf("{")))
+    if (!parsed.rows) throw new Error(`database ${readOnly ? "read" : "write"} failed: ${JSON.stringify(parsed.error ?? parsed).slice(0, 600)}`)
+    return parsed.rows
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
