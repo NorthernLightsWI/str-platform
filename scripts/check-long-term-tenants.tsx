@@ -145,9 +145,9 @@ async function database() {
     CREATE TABLE storage.objects (id uuid, bucket_id text, name text, owner uuid);
     GRANT USAGE ON SCHEMA public, auth TO anon, authenticated, service_role;`)
   const files = readdirSync(MIGS).filter(x => x.endsWith(".sql") && !/thermostat_scheduler|ownerrez_sync_schedule/.test(x)).sort()
-  check("db", "the new migration is the last one applied", "20261208000001_booking_overrides.sql", files.at(-1))
+  check("db", "the booking_overrides migration is applied", true, files.includes("20261208000001_booking_overrides.sql"))
   for (const f of files) await db.exec(readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, ""))
-  const again = await db.exec(readFileSync(join(MIGS, files.at(-1)!), "utf8")).then(() => "ok", (e: Error) => e.message)
+  const again = await db.exec(readFileSync(join(MIGS, "20261208000001_booking_overrides.sql"), "utf8")).then(() => "ok", (e: Error) => e.message)
   check("db", "applies twice", "ok", again)
 
   const owner = "00000000-0000-0000-0000-000000000001"

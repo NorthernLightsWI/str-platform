@@ -6,6 +6,7 @@ import {
   Plug, Users, Database, Building2, Mail, Send, Wand2, BarChart2, Activity,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { OwnershipTab, type OwnershipTabBuilding, type OwnershipTabRow } from "./ownership-tab"
 import {
   saveSettings,
   syncOwnerRez,
@@ -84,7 +85,7 @@ export type SyncLogRow = {
   created_at     : string
 }
 
-type Tab = "integrations" | "users" | "sync" | "visibility" | "groups" | "reports" | "pricelabs" | "benchmarks" | "thermostats"
+type Tab = "integrations" | "users" | "sync" | "visibility" | "groups" | "reports" | "pricelabs" | "benchmarks" | "thermostats" | "ownership"
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -1760,6 +1761,7 @@ export function SettingsClient({
   plProperties = [],
   benchmarkProperties = [],
   thermostatProps,
+  ownershipProps,
 }: {
   settings             : SettingsData
   users                : UserRow[]
@@ -1770,6 +1772,7 @@ export function SettingsClient({
   plProperties        ?: PriceLabsPropertyRow[]
   benchmarkProperties ?: BenchmarkPropertyRow[]
   thermostatProps     ?: ThermostatTabProps & { initialApiKey: string }
+  ownershipProps      ?: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[] }
 }) {
   const [tab, setTab] = useState<Tab>("integrations")
 
@@ -1778,6 +1781,7 @@ export function SettingsClient({
     { value: "pricelabs",    label: "PriceLabs",    icon: Database    },
     { value: "benchmarks",   label: "Benchmarks",   icon: BarChart2   },
     { value: "thermostats",  label: "Thermostats",  icon: Activity    },
+    { value: "ownership",    label: "Ownership costs", icon: Building2 },
     { value: "users",        label: "Users",         icon: Users      },
     { value: "sync",         label: "Data Sync",    icon: Database    },
     { value: "visibility",   label: "Visibility",   icon: Building2   },
@@ -1824,6 +1828,7 @@ export function SettingsClient({
       {tab === "groups"       && <GroupsTab initialProperties={groupProperties} />}
       {tab === "reports"      && <ReportsTab initialEmail={settings.report_email} />}
       {tab === "thermostats"  && thermostatProps && <ThermostatsTab {...thermostatProps} />}
+      {tab === "ownership"    && ownershipProps && <OwnershipTab {...ownershipProps} />}
     </div>
   )
 }

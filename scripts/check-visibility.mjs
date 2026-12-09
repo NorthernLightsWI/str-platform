@@ -44,6 +44,7 @@ const PROPERTY_SCOPED_TABLES = [
   "thermostat_readings",
   "alerts",
   "booking_overrides",
+  "ownership_costs",
   "property_expenses",
 ]
 

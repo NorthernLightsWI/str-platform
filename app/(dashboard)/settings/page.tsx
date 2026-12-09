@@ -58,7 +58,7 @@ export default async function SettingsPage() {
     { data: settingsData }, { data: usersData }, { data: logData },
     { data: propData }, { data: plPropData }, { data: benchPropData }, { data: comp90Data },
     { data: thermostatDeviceData }, { data: thermostatSettingsData }, { data: thermostatEventData },
-    { data: climateData },
+    { data: climateData }, { data: ownershipBuildingData }, { data: ownershipRowData },
   ] = await Promise.all([
     admin.from("app_settings").select("key, value"),
     admin.from("profiles").select("id, email, full_name, role, created_at").order("created_at"),
@@ -71,6 +71,9 @@ export default async function SettingsPage() {
     (admin as any).from("visible_thermostat_settings").select("*"),
     (admin as any).from("visible_thermostat_events").select("*").order("occurred_at", { ascending: false }).limit(50),
     (admin as any).from("visible_properties").select(["id", ...LIMIT_KEYS].join(", ")).eq("is_active", true),
+    (admin as any).from("expense_buildings").select("building, kind, short_term_share_pct, upper_split_pct, whole_property_id, upper_property_id, lower_property_id").order("building"),
+    // Empty (not an error) before the ownership_costs migration is applied.
+    (admin as any).from("visible_ownership_costs").select("building, year, monthly_mortgage, mortgage_includes_escrow, annual_insurance, annual_property_tax, source, source_detail, note"),
   ])
 
   const rawSettings: Record<string, string> = {}
@@ -332,6 +335,12 @@ export default async function SettingsPage() {
         plProperties={plProperties}
         benchmarkProperties={benchmarkProperties}
         thermostatProps={thermostatProps}
+        ownershipProps={{
+          // Buildings whose listings are all hidden are left out, like the visible_* views.
+          buildings: ((ownershipBuildingData as any[] | null) ?? []).filter(b => [b.whole_property_id, b.upper_property_id, b.lower_property_id].filter(Boolean)
+            .some((id: string) => !hiddenIds.includes(id))).map(b => ({ building: b.building, kind: b.kind, short_term_share_pct: b.short_term_share_pct == null ? null : Number(b.short_term_share_pct), upper_split_pct: b.upper_split_pct == null ? null : Number(b.upper_split_pct) })),
+          rows: ((ownershipRowData as any[] | null) ?? []).map(r => ({ ...r, monthly_mortgage: r.monthly_mortgage == null ? null : Number(r.monthly_mortgage), annual_insurance: r.annual_insurance == null ? null : Number(r.annual_insurance), annual_property_tax: r.annual_property_tax == null ? null : Number(r.annual_property_tax) })),
+        }}
       />
     </div>
   )

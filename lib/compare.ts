@@ -11,12 +11,14 @@
 // Kept revenue = kept_revenue of cancelled guest bookings, spread over the stay's would-be nights. Never revenue or nights.
 // Expenses   = summarizeExpenses (lib/expense-totals.ts, the same math as getExpenseSummary): duplex split, short-term share.
 //              Year views select by spreadsheet year (source_year), month views by expense_date.
-// Profit     = revenue - core expenses (- channel fees when that switch is on). Extra expenses (profit_group 'additional',
+// Operating profit = revenue - core expenses (- channel fees when that switch is on).
+// Profit after ownership costs = operating profit - mortgage, insurance and property tax (lib/ownership.ts). Extra expenses (profit_group 'additional',
 //              e.g. furniture and decor, repairs) are never in profit.
 // Long-term tenants = bookings flagged is_long_term (booking_overrides). Left out of revenue, nights, ADR, channel fees
 //              and occupancy unless includeLongTerm is on; their nights are also taken out of the available nights.
 
 import { addDays, daysBetween } from "./local-date"
+import { OWNERSHIP_EXPENSE_CATEGORIES } from "./ownership"
 import { summarizeExpenses, type ExpenseBuilding, type GroupTotals, type ProfitGroup, type UnitScope } from "./expense-totals"
 
 // ── Access ──────────────────────────────────────────────────────────────────
@@ -267,7 +269,9 @@ export function unitMetrics(
   const excludedNights = [...leaseNights].filter(d => !nightsSet.has(d)).length
 
   let core = 0, additional = 0, cats: CategoryAmount[] = [], extraCats: CategoryAmount[] = []
-  const mine = building && unit.building && unit.scope ? expensesInPeriod(expenses.filter(e => e.building === unit.building), period, basis) : []
+  // Ownership-cost categories (property tax) are counted in ownership costs, not here, so they count once.
+  const mine = building && unit.building && unit.scope
+    ? expensesInPeriod(expenses.filter(e => e.building === unit.building && !OWNERSHIP_EXPENSE_CATEGORIES.includes(e.category)), period, basis) : []
   if (building && unit.scope && mine.length) {
     const s = summarizeExpenses(mine, building, period.start, period.end)
     core       = unitExpenseShare(s.core, unit.scope)
@@ -327,11 +331,12 @@ export function portfolioProfit(p: PortfolioMetrics, subtractChannelFees: boolea
 // ── Change ──────────────────────────────────────────────────────────────────
 
 export type MetricKey = "revenue" | "nights" | "occupancy" | "adr" | "channelFees" | "coreExpenses" | "profit" | "additionalExpenses" | "keptRevenue"
+  | "ownershipCosts" | "profitAfterOwnership"
 
 // Costs going up is bad; everything else going up is good.
 export const HIGHER_IS_BETTER: Record<MetricKey, boolean> = {
-  revenue: true, nights: true, occupancy: true, adr: true, profit: true, keptRevenue: true,
-  channelFees: false, coreExpenses: false, additionalExpenses: false,
+  revenue: true, nights: true, occupancy: true, adr: true, profit: true, keptRevenue: true, profitAfterOwnership: true,
+  channelFees: false, coreExpenses: false, additionalExpenses: false, ownershipCosts: false,
 }
 
 export type Change = { diff: number | null; pct: number | null; tone: "good" | "bad" | "neutral" }

@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation"
 import { createClient }      from "@/lib/supabase/server"
+import type { OwnershipCostRow } from "@/lib/ownership"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { canViewFinancials, type CompareBooking, type CompareProperty } from "@/lib/compare"
 import { loadExpenseData } from "@/lib/expenses"
@@ -57,6 +58,17 @@ export default async function ComparePage() {
 
   const { buildings, rows: expenses } = await loadExpenseData(supabase)
 
+  // Ownership costs (Settings -> Ownership costs). If they cannot be read (e.g. before the migration), every unit
+  // shows "not entered" for them and the rest of the page is unchanged.
+  const { data: ownData, error: oe } = await admin.from("visible_ownership_costs")
+    .select("building, year, monthly_mortgage, mortgage_includes_escrow, annual_insurance, annual_property_tax")
+  if (oe) console.error("[compare] could not read ownership costs:", oe.message)
+  const n = (v: unknown) => (v == null ? null : Number(v))
+  const ownership: OwnershipCostRow[] = (ownData ?? []).map((o: any) => ({
+    building: o.building, year: Number(o.year), mortgage_includes_escrow: !!o.mortgage_includes_escrow,
+    monthly_mortgage: n(o.monthly_mortgage), annual_insurance: n(o.annual_insurance), annual_property_tax: n(o.annual_property_tax),
+  }))
+
   return (
     <div className="p-6 space-y-5 max-w-[1400px]">
       <div>
@@ -65,7 +77,7 @@ export default async function ComparePage() {
           Revenue, occupancy, costs and profit, year over year or month over the same month last year.
         </p>
       </div>
-      <CompareClient bookings={bookings} properties={properties} buildings={buildings} expenses={expenses} today={todayLocal()} />
+      <CompareClient bookings={bookings} properties={properties} buildings={buildings} expenses={expenses} today={todayLocal()} ownership={ownership} />
     </div>
   )
 }

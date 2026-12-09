@@ -9,6 +9,7 @@ import {
   type CompareBooking, type CompareMode, type CompareProperty, type CompareUnit, type ExpenseInputRow, type MetricKey,
   type CategoryAmount, type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
 } from "@/lib/compare"
+import { ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, type OwnershipCostRow, type OwnershipParts } from "@/lib/ownership"
 
 // Display names for expense categories (the stored names stay as imported).
 const CATEGORY_LABEL: Record<string, string> = { "Furnishings & Decor": "Furniture & decor" }
@@ -26,15 +27,21 @@ const ROWS: Row[] = [
   { key: "adr",                label: "ADR",                 fmt: usd,                         diffFmt: usdS },
   { key: "channelFees",        label: "Channel fees",        fmt: usd,                         diffFmt: usdS },
   { key: "coreExpenses",       label: "Core expenses",       fmt: usd,                         diffFmt: usdS },
-  { key: "profit",             label: "Profit",              fmt: usd,                         diffFmt: usdS },
+  { key: "profit",             label: "Operating profit",    fmt: usd,                         diffFmt: usdS },
+  { key: "ownershipCosts",     label: "Ownership costs",     fmt: usd,                         diffFmt: usdS },
+  { key: "profitAfterOwnership", label: "Profit after ownership costs", fmt: usd,              diffFmt: usdS },
   { key: "additionalExpenses", label: "Extra expenses",      fmt: usd,                         diffFmt: usdS },
   { key: "keptRevenue",        label: "Kept revenue (cancelled)", fmt: usd,                    diffFmt: usdS },
 ]
 
 type AnyMetrics = UnitMetrics | PortfolioMetrics
 
-// null = "no data": booking figures need bookings, expense figures need expense rows.
-function valueOf(m: AnyMetrics, key: MetricKey, profit: number | null, hasMapping: boolean): number | null {
+// Ownership costs of one unit or the portfolio for one period: total = null when something is not entered.
+type Own = { total: number | null; missing: boolean; missingLabel: string } | null
+const ownOfUnit = (p: OwnershipParts | null): Own => p && { total: p.total, missing: p.total == null, missingLabel: "not entered" }
+
+// null = "no data": booking figures need bookings, expense figures need expense rows, ownership figures need ownership costs.
+function valueOf(m: AnyMetrics, key: MetricKey, profit: number | null, hasMapping: boolean, own: Own = null): number | null {
   switch (key) {
     case "revenue": case "nights": case "channelFees": return m.hasBookings ? m[key] : null
     case "occupancy": return m.occupancy
@@ -42,11 +49,20 @@ function valueOf(m: AnyMetrics, key: MetricKey, profit: number | null, hasMappin
     case "keptRevenue": return m.hasBookings || m.keptRevenue > 0 ? m.keptRevenue : null
     case "coreExpenses": case "additionalExpenses": return hasMapping && m.hasExpenses ? m[key] : null
     case "profit": return profit
+    case "ownershipCosts": return own?.total ?? null
+    case "profitAfterOwnership": return profitAfterOwnership(profit, own?.total ?? null)
   }
 }
 
 const TONE = { good: "text-emerald-600 dark:text-emerald-400", bad: "text-red-600 dark:text-red-400", neutral: "text-muted-foreground" }
 const NoData = () => <span className="text-xs text-muted-foreground/70 italic">no data</span>
+const NotEntered = ({ label }: { label: string }) => <span className="text-xs text-amber-600 dark:text-amber-400 italic" data-testid="not-entered">{label}</span>
+// What an empty cell says: ownership figures with missing costs say "not entered" (or "incomplete" for the portfolio).
+function Empty({ k, own, profit }: { k: MetricKey; own: Own; profit: number | null }) {
+  if (k === "ownershipCosts" && own?.missing) return <NotEntered label={own.missingLabel} />
+  if (k === "profitAfterOwnership" && own?.missing && profit != null) return <NotEntered label={own.missingLabel} />
+  return <NoData />
+}
 
 function Toggle<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void }) {
   return (
@@ -87,8 +103,9 @@ function Card({ title, subtitle, children, className, testId }: { title: React.R
 }
 
 // One metric table: both periods side by side with the change in dollars (or points) and percent.
-function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, prevLabel }: {
+function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, prevLabel, curOwn = null, prevOwn = null }: {
   cur: AnyMetrics; prev: AnyMetrics; curProfit: number | null; prevProfit: number | null; hasMapping: boolean; curLabel: string; prevLabel: string
+  curOwn?: Own; prevOwn?: Own
 }) {
   return (
     <div className="overflow-x-auto">
@@ -104,14 +121,14 @@ function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, p
         </thead>
         <tbody>
           {ROWS.map(r => {
-            const a = valueOf(cur, r.key, curProfit, hasMapping), b = valueOf(prev, r.key, prevProfit, hasMapping)
+            const a = valueOf(cur, r.key, curProfit, hasMapping, curOwn), b = valueOf(prev, r.key, prevProfit, hasMapping, prevOwn)
             const c = change(a, b, r.key)
             return (
-              <tr key={r.key} data-metric={r.key} className={cn("border-b border-border/50 last:border-0", r.key === "profit" && "font-semibold",
+              <tr key={r.key} data-metric={r.key} className={cn("border-b border-border/50 last:border-0", (r.key === "profit" || r.key === "profitAfterOwnership") && "font-semibold",
                 (r.key === "additionalExpenses" || r.key === "keptRevenue") && "text-muted-foreground")}>
                 <td className="py-2 pr-4">{r.label}</td>
-                <td className="py-2 px-3 text-right tabular-nums">{a == null ? <NoData /> : r.fmt(a)}</td>
-                <td className="py-2 px-3 text-right tabular-nums">{b == null ? <NoData /> : r.fmt(b)}</td>
+                <td className="py-2 px-3 text-right tabular-nums">{a == null ? <Empty k={r.key} own={curOwn} profit={curProfit} /> : r.fmt(a)}</td>
+                <td className="py-2 px-3 text-right tabular-nums">{b == null ? <Empty k={r.key} own={prevOwn} profit={prevProfit} /> : r.fmt(b)}</td>
                 <td className={cn("py-2 px-3 text-right tabular-nums", TONE[c.tone])}>{c.diff == null ? "—" : r.diffFmt(c.diff)}</td>
                 <td className={cn("py-2 pl-3 text-right tabular-nums", TONE[c.tone])}>{c.pct == null ? "—" : `${c.pct > 0 ? "+" : ""}${c.pct.toFixed(1)}%`}</td>
               </tr>
@@ -123,10 +140,11 @@ function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, p
   )
 }
 
-type UnitRow = { unit: CompareUnit; building: UnitBuilding | null; cur: UnitMetrics; prev: UnitMetrics }
+type UnitRow = { unit: CompareUnit; building: UnitBuilding | null; cur: UnitMetrics; prev: UnitMetrics; curOwn: OwnershipParts | null; prevOwn: OwnershipParts | null }
 
-export function CompareClient({ bookings, properties, buildings, expenses, today }: {
+export function CompareClient({ bookings, properties, buildings, expenses, today, ownership = [] }: {
   bookings: CompareBooking[]; properties: CompareProperty[]; buildings: UnitBuilding[]; expenses: ExpenseInputRow[]; today: string
+  ownership?: OwnershipCostRow[]   // per building and year (Settings -> Ownership costs)
 }) {
   const thisYear  = Number(today.slice(0, 4))
   const thisMonth = Number(today.slice(5, 7))
@@ -153,21 +171,33 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
   const units = useMemo(() => buildUnits(properties, buildings, bookings), [properties, buildings, bookings])
   const buildingOf = useMemo(() => new Map(buildings.map(b => [b.building, b])), [buildings])
 
+  // A unit's mortgage, insurance and property tax for a period (null when the unit has no building mapping).
+  const ownOf = (unit: CompareUnit, building: UnitBuilding | null, p: Period): OwnershipParts | null =>
+    building && unit.scope ? ownershipForUnit(ownership.find(o => o.building === building.building && o.year === Number(p.start.slice(0, 4))), building, unit.scope, p) : null
+
   const rows: UnitRow[] = useMemo(() => units.map(unit => {
     const building = unit.building ? buildingOf.get(unit.building) ?? null : null
     return {
       unit, building,
       cur : unitMetrics(unit, bookings, expenses, building, cmp.current,  mode, { includeLongTerm }),
       prev: unitMetrics(unit, bookings, expenses, building, cmp.previous, mode, { includeLongTerm }),
+      curOwn : ownOf(unit, building, cmp.current),
+      prevOwn: ownOf(unit, building, cmp.previous),
     }
   // Active units always; inactive ones only when they had bookings in one of the two periods, and only while
   // "Show inactive units" is on. The portfolio totals cover exactly the units listed.
   }).filter(r => r.unit.active || (showInactive && (r.cur.hasBookings || r.prev.hasBookings))),
-  [units, buildingOf, bookings, expenses, cmp, mode, includeLongTerm, showInactive])
+  [units, buildingOf, bookings, expenses, cmp, mode, includeLongTerm, showInactive, ownership])
   const excludedStays = rows.reduce((t, r) => t + r.cur.excludedStays + r.prev.excludedStays, 0)
 
   const pCur  = portfolioMetrics(rows.map(r => r.cur))
   const pPrev = portfolioMetrics(rows.map(r => r.prev))
+  // Portfolio ownership: a total only when every listed unit has its costs entered; otherwise "incomplete".
+  const portOwn = (list: (OwnershipParts | null)[]): Own => {
+    const o = portfolioOwnership(list.filter((x): x is OwnershipParts => !!x))
+    return { total: o.complete ? o.total : null, missing: !o.complete, missingLabel: `incomplete (${o.missingUnits} unit${o.missingUnits === 1 ? "" : "s"} not entered)` }
+  }
+  const pCurOwn = portOwn(rows.map(r => r.curOwn)), pPrevOwn = portOwn(rows.map(r => r.prevOwn))
   const label = (p: Period) => mode === "year" ? String(p.year) : `${MONTHS[(p.month ?? 1) - 1]} ${p.year}`
   const noTax = [pCur.bookingsWithoutTax, pPrev.bookingsWithoutTax]
   const detail = rows.find(r => r.unit.id === selected) ?? null
@@ -177,7 +207,10 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
 
   const notes = (r: UnitRow) => {
     const n: string[] = []
-    if (r.building && Number(r.building.short_term_share_pct ?? 100) < 100) n.push("short-term share of building costs; long-term rent is not included")
+    if (r.building && Number(r.building.short_term_share_pct ?? 100) < 100) {
+      n.push("short-term share of building costs; long-term rent is not included")
+      n.push(`ownership costs at the ${Number(r.building.short_term_share_pct)}% short-term share (change it in Settings → Ownership costs)`)
+    }
     if (r.building?.kind === "duplex") {
       const up = Number(r.building.upper_split_pct ?? 50)
       n.push(`shared costs split ${up % 1 ? up.toFixed(1) : up}/${(100 - up) % 1 ? (100 - up).toFixed(1) : 100 - up}`)
@@ -224,8 +257,13 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
       <div className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground space-y-1" data-testid="period-caption">
         <p className="text-sm font-medium text-foreground">{caption}</p>
         <p>
-          Revenue excludes tax and is counted by night stayed. {cmp.expenseBasis}. Profit = revenue − core expenses
+          Revenue excludes tax and is counted by night stayed. {cmp.expenseBasis}. Operating profit = revenue − core expenses
           {subtractFees ? " − channel fees" : ""}; extra expenses (furniture and decor, repairs and other one-offs) and kept revenue are never in profit.
+        </p>
+        <p data-testid="ownership-caption">
+          Profit after ownership costs = operating profit − mortgage, insurance and property tax (Settings → Ownership costs), prorated to the dates
+          compared: mortgage by months ({periodShare(cmp.current).months.toFixed(2)} of 12), insurance and tax by days ({periodShare(cmp.current).days} of the year).
+          Duplex costs are split Upper/Lower; a single building counts at its short-term share.
         </p>
         {(noTax[0] > 0 || noTax[1] > 0) && (
           <p>{noTax[0]} booking{noTax[0] === 1 ? "" : "s"} in {label(cmp.current)} and {noTax[1]} in {label(cmp.previous)} without tax detail (counted at their full amount).</p>
@@ -250,7 +288,7 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
         <>
           {/* Portfolio */}
           <Card title="Portfolio" subtitle={<>{caption} · {rows.length} units</>} testId="portfolio">
-            <MetricTable cur={pCur} prev={pPrev} curProfit={portfolioProfit(pCur, subtractFees)} prevProfit={portfolioProfit(pPrev, subtractFees)}
+            <MetricTable cur={pCur} prev={pPrev} curProfit={portfolioProfit(pCur, subtractFees)} prevProfit={portfolioProfit(pPrev, subtractFees)} curOwn={pCurOwn} prevOwn={pPrevOwn}
               hasMapping curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} />
           </Card>
 
@@ -286,12 +324,13 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
                           <div className="mt-0.5 inline-flex items-center text-[11px] font-medium text-primary">Details <ChevronRight className="size-3" /></div>
                         </td>
                         {ROWS.map(m => {
-                          const a = valueOf(r.cur, m.key, cp, hasMap), b = valueOf(r.prev, m.key, pp, hasMap)
+                          const co = ownOfUnit(r.curOwn), po = ownOfUnit(r.prevOwn)
+                          const a = valueOf(r.cur, m.key, cp, hasMap, co), b = valueOf(r.prev, m.key, pp, hasMap, po)
                           const c = change(a, b, m.key)
                           return (
                             <td key={m.key} className="py-2 px-3 text-right tabular-nums whitespace-nowrap">
-                              <div>{a == null ? <NoData /> : m.fmt(a)}</div>
-                              <div className="text-xs text-muted-foreground">{b == null ? <NoData /> : m.fmt(b)}</div>
+                              <div>{a == null ? <Empty k={m.key} own={co} profit={cp} /> : m.fmt(a)}</div>
+                              <div className="text-xs text-muted-foreground">{b == null ? <Empty k={m.key} own={po} profit={pp} /> : m.fmt(b)}</div>
                               <div className={cn("text-xs", TONE[c.tone])}>
                                 {c.diff == null ? "—" : `${m.diffFmt(c.diff)}${c.pct == null ? "" : ` (${c.pct > 0 ? "+" : ""}${c.pct.toFixed(0)}%)`}`}
                               </div>
@@ -311,9 +350,46 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
   )
 }
 
+// The three parts of a unit's ownership costs, both periods, each "not entered" when missing.
+function OwnershipBreakdown({ row, curLabel, prevLabel }: { row: UnitRow; curLabel: string; prevLabel: string }) {
+  const a = row.curOwn, b = row.prevOwn
+  if (!a || !b) return null
+  const share = Math.round(a.share * 1000) / 10
+  const parts: { key: "mortgage" | "insurance" | "tax" | "total"; label: string }[] = [
+    { key: "mortgage", label: "Mortgage" }, { key: "insurance", label: "Insurance" }, { key: "tax", label: "Property tax" }, { key: "total", label: "Ownership costs" },
+  ]
+  const show = (p: OwnershipParts, k: (typeof parts)[number]["key"]) => {
+    const v = p[k]
+    if ((k === "insurance" || k === "tax") && p.escrow) return <span className="text-xs text-muted-foreground italic">in mortgage</span>
+    return v == null ? <NotEntered label="not entered" /> : usd(v)
+  }
+  return (
+    <>
+      <h3 className="mt-5 mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Ownership costs</h3>
+      <p className="mb-2 text-[11px] text-muted-foreground" data-testid="ownership-share">
+        {share === 100 ? "The whole building's costs." : `${share}% of the building's costs${row.building?.kind === "duplex" ? ` (${row.unit.scope === "upper" ? "Upper" : "Lower"} share)` : " (short-term share; change it in Settings → Ownership costs)"}.`}
+      </p>
+      <table className="w-full text-sm" data-testid="ownership-breakdown">
+        <thead><tr className="border-b border-border text-xs text-muted-foreground">
+          <th className="py-1.5 pr-4 text-left font-medium">Part</th>
+          <th className="py-1.5 px-3 text-right font-medium">{curLabel}</th>
+          <th className="py-1.5 px-3 text-right font-medium">{prevLabel}</th>
+        </tr></thead>
+        <tbody>{parts.map(p => (
+          <tr key={p.key} data-part={p.key} className={cn("border-b border-border/50 last:border-0", p.key === "total" && "font-medium")}>
+            <td className="py-1.5 pr-4">{p.label}</td>
+            <td className="py-1.5 px-3 text-right tabular-nums">{show(a, p.key)}</td>
+            <td className="py-1.5 px-3 text-right tabular-nums">{show(b, p.key)}</td>
+          </tr>
+        ))}</tbody>
+      </table>
+    </>
+  )
+}
+
 type ChartMetric = "revenue" | "nights" | "coreExpenses" | "profit"
 const CHART_METRICS: { value: ChartMetric; label: string }[] = [
-  { value: "revenue", label: "Revenue" }, { value: "nights", label: "Nights" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Profit" },
+  { value: "revenue", label: "Revenue" }, { value: "nights", label: "Nights" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Operating profit" },
 ]
 
 function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes, includeLongTerm }: {
@@ -381,7 +457,8 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div>
           <MetricTable cur={row.cur} prev={row.prev} curProfit={unitProfit(row.cur, hasMap, subtractFees)} prevProfit={unitProfit(row.prev, hasMap, subtractFees)}
-            hasMapping={hasMap} curLabel={curLabel} prevLabel={prevLabel} />
+            hasMapping={hasMap} curLabel={curLabel} prevLabel={prevLabel} curOwn={ownOfUnit(row.curOwn)} prevOwn={ownOfUnit(row.prevOwn)} />
+          <OwnershipBreakdown row={row} curLabel={curLabel} prevLabel={prevLabel} />
           {categoryTable("Core expenses by category", "core-categories", m => m.coreByCategory, "coreExpenses")}
           {categoryTable("Extra expenses by category (never in profit)", "extra-categories", m => m.extraByCategory, "additionalExpenses")}
         </div>
