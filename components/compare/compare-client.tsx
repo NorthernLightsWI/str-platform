@@ -9,6 +9,7 @@ import {
   type CompareBooking, type CompareMode, type CompareProperty, type CompareUnit, type ExpenseInputRow, type MetricKey,
   type CategoryAmount, type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
 } from "@/lib/compare"
+import { buildingCoreExpenses, buildingOwnership, buildingProfit, longTermIncome, type BuildingProfit, type LongTermRent } from "@/lib/building"
 import { ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, type OwnershipCostRow, type OwnershipParts } from "@/lib/ownership"
 
 // Display names for expense categories (the stored names stay as imported).
@@ -142,9 +143,10 @@ function MetricTable({ cur, prev, curProfit, prevProfit, hasMapping, curLabel, p
 
 type UnitRow = { unit: CompareUnit; building: UnitBuilding | null; cur: UnitMetrics; prev: UnitMetrics; curOwn: OwnershipParts | null; prevOwn: OwnershipParts | null }
 
-export function CompareClient({ bookings, properties, buildings, expenses, today, ownership = [] }: {
+export function CompareClient({ bookings, properties, buildings, expenses, today, ownership = [], rents = [] }: {
   bookings: CompareBooking[]; properties: CompareProperty[]; buildings: UnitBuilding[]; expenses: ExpenseInputRow[]; today: string
   ownership?: OwnershipCostRow[]   // per building and year (Settings -> Ownership costs)
+  rents?: LongTermRent[]           // long-term rents (Settings -> Long-term rents), for the whole-building view
 }) {
   const thisYear  = Number(today.slice(0, 4))
   const thisMonth = Number(today.slice(5, 7))
@@ -282,7 +284,8 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
             <ArrowLeft className="size-4" /> Back to all units
           </button>
           <UnitDetail row={detail} bookings={bookings} expenses={expenses} periods={[cmp.current, cmp.previous]} caption={caption}
-            curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} subtractFees={subtractFees} notes={notes(detail)} includeLongTerm={includeLongTerm} />
+            curLabel={label(cmp.current)} prevLabel={label(cmp.previous)} subtractFees={subtractFees} notes={notes(detail)} includeLongTerm={includeLongTerm}
+            mode={mode} ownership={ownership} rents={rents} />
         </>
       ) : (
         <>
@@ -392,9 +395,10 @@ const CHART_METRICS: { value: ChartMetric; label: string }[] = [
   { value: "revenue", label: "Revenue" }, { value: "nights", label: "Nights" }, { value: "coreExpenses", label: "Core expenses" }, { value: "profit", label: "Operating profit" },
 ]
 
-function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes, includeLongTerm }: {
+function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevLabel, subtractFees, notes, includeLongTerm, mode = "year", ownership = [], rents = [] }: {
   row: UnitRow; bookings: CompareBooking[]; expenses: ExpenseInputRow[]; periods: [Period, Period]; caption: string
   curLabel: string; prevLabel: string; subtractFees: boolean; notes: string[]; includeLongTerm: boolean
+  mode?: CompareMode; ownership?: OwnershipCostRow[]; rents?: LongTermRent[]
 }) {
   const [metric, setMetric] = useState<ChartMetric>("revenue")
   const hasMap = !!row.building
@@ -461,6 +465,8 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
           <OwnershipBreakdown row={row} curLabel={curLabel} prevLabel={prevLabel} />
           {categoryTable("Core expenses by category", "core-categories", m => m.coreByCategory, "coreExpenses")}
           {categoryTable("Extra expenses by category (never in profit)", "extra-categories", m => m.extraByCategory, "additionalExpenses")}
+          <WholeBuilding row={row} bookings={bookings} expenses={expenses} periods={periods} mode={mode} subtractFees={subtractFees}
+            includeLongTerm={includeLongTerm} ownership={ownership} rents={rents} curLabel={curLabel} prevLabel={prevLabel} />
         </div>
         <div>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -513,5 +519,92 @@ function UnitDetail({ row, bookings, expenses, periods, caption, curLabel, prevL
         </div>
       </div>
     </Card>
+  )
+}
+
+// ── Whole building (a single building that is partly long-term, e.g. Morrison) ──
+// The short-term (25% share) figures above stay as they are; this adds the long-term rents and counts the building's
+// costs at 100%. lib/building.ts has the rules (proration, the flagged long-term stay, missing data).
+function WholeBuilding({ row, bookings, expenses, periods, mode, subtractFees, includeLongTerm, ownership, rents, curLabel, prevLabel }: {
+  row: UnitRow; bookings: CompareBooking[]; expenses: ExpenseInputRow[]; periods: [Period, Period]; mode: CompareMode; subtractFees: boolean
+  includeLongTerm: boolean; ownership: OwnershipCostRow[]; rents: LongTermRent[]; curLabel: string; prevLabel: string
+}) {
+  const b = row.building
+  if (!b || b.kind !== "single" || Number(b.short_term_share_pct ?? 100) >= 100) return null
+  const calc = (m: UnitMetrics, p: Period): BuildingProfit => buildingProfit({
+    shortTermRevenue: m.revenue, channelFees: m.channelFees, subtractChannelFees: subtractFees,
+    longTerm: longTermIncome(rents, b.building, bookings, row.unit.memberIds, p, includeLongTerm),
+    coreExpensesTotal: buildingCoreExpenses(expenses, b, p, mode)?.total ?? null,
+    ownership: buildingOwnership(ownership.find(o => o.building === b.building && o.year === p.year), b, p),
+  })
+  const A = calc(row.cur, periods[0]), B = calc(row.prev, periods[1])
+  const catsA = buildingCoreExpenses(expenses, b, periods[0], mode)?.byCategory ?? [], catsB = buildingCoreExpenses(expenses, b, periods[1], mode)?.byCategory ?? []
+  const catNames = [...new Set([...catsA, ...catsB].map(c => c.category))].sort()
+  const incomplete = A.incomplete.length > 0 || B.incomplete.length > 0
+  const NE = () => <NotEntered label="not entered" />
+  const INC = () => <NotEntered label="incomplete" />
+
+  type Line = { key: string; label: string; a: number | null; b: number | null; empty: (x: BuildingProfit) => React.ReactNode; k: MetricKey; strong?: boolean; sub?: boolean }
+  const unitLines: Line[] = A.longTerm.units.map((u, i) => ({
+    key: `rent-${u.unit}`, label: u.unit, a: u.amount, b: B.longTerm.units.find(x => x.unit === u.unit)?.amount ?? null, empty: () => <NE />, k: "revenue", sub: true,
+  }))
+  const flaggedA = A.longTerm.flagged.reduce((t, f) => t + f.amount, 0), flaggedB = B.longTerm.flagged.reduce((t, f) => t + f.amount, 0)
+  const showFlagged = A.longTerm.flagged.length > 0 || B.longTerm.flagged.length > 0
+  const lines: Line[] = [
+    { key: "shortTermRevenue", label: "Short-term revenue", a: A.shortTermRevenue, b: B.shortTermRevenue, empty: () => <NoData />, k: "revenue" },
+    { key: "longTermRent", label: "Long-term rent income", a: A.longTerm.total, b: B.longTerm.total, empty: () => <NE />, k: "revenue" },
+    ...unitLines,
+    ...(showFlagged ? [{ key: "flaggedStay", label: includeLongTerm ? "Flagged long-term stay (already in short-term revenue)" : "Flagged long-term stay (lease booked in OwnerRez)",
+      a: includeLongTerm ? 0 : flaggedA, b: includeLongTerm ? 0 : flaggedB, empty: () => <NoData />, k: "revenue" as MetricKey, sub: true }] : []),
+    { key: "totalIncome", label: "Total building income", a: A.totalIncome, b: B.totalIncome, empty: () => <INC />, k: "revenue", strong: true },
+    { key: "coreExpenses", label: "Building expenses (100%)", a: A.coreExpenses, b: B.coreExpenses, empty: () => <NoData />, k: "coreExpenses" },
+    ...catNames.map(n => ({ key: `cat-${n}`, label: CATEGORY_LABEL[n] ?? n, a: catsA.find(c => c.category === n)?.total ?? (A.coreExpenses == null ? null : 0),
+      b: catsB.find(c => c.category === n)?.total ?? (B.coreExpenses == null ? null : 0), empty: () => <NoData />, k: "coreExpenses" as MetricKey, sub: true })),
+    ...(subtractFees ? [{ key: "channelFees", label: "Channel fees", a: A.channelFees, b: B.channelFees, empty: () => <NoData />, k: "channelFees" as MetricKey }] : []),
+    { key: "profitBefore", label: "Building profit before ownership costs", a: A.profitBefore, b: B.profitBefore, empty: () => <INC />, k: "profit", strong: true },
+    { key: "mortgage", label: "Mortgage (100%)", a: A.ownership.mortgage, b: B.ownership.mortgage, empty: () => <NE />, k: "ownershipCosts", sub: true },
+    { key: "insurance", label: "Insurance (100%)", a: A.ownership.insurance, b: B.ownership.insurance, empty: () => <NE />, k: "ownershipCosts", sub: true },
+    { key: "tax", label: "Property tax (100%)", a: A.ownership.tax, b: B.ownership.tax, empty: () => <NE />, k: "ownershipCosts", sub: true },
+    { key: "ownership", label: "Ownership costs (100%)", a: A.ownership.total, b: B.ownership.total, empty: () => <NE />, k: "ownershipCosts" },
+    { key: "profitAfter", label: "Building profit after ownership costs", a: A.profitAfter, b: B.profitAfter, empty: () => <INC />, k: "profitAfterOwnership", strong: true },
+  ]
+  return (
+    <div data-testid="whole-building">
+      <h3 className="mt-6 mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        Whole building{incomplete && <span className="ml-2 normal-case tracking-normal text-amber-600 dark:text-amber-400" data-testid="building-incomplete">incomplete</span>}
+      </h3>
+      <p className="mb-2 text-[11px] text-muted-foreground">
+        {b.building}: short-term revenue plus long-term rents, with every building cost at 100% (not the {Number(b.short_term_share_pct)}% short-term share used above).
+        Rents are prorated by days (Settings → Long-term rents). {includeLongTerm
+          ? "The flagged long-term stay is counted in short-term revenue (Include long-term tenants is on), so it is not added to long-term rent."
+          : "The flagged long-term stay counts as long-term rent income, not short-term revenue."}
+        {" "}A rent entered for the short-term unit is not counted on nights that stay covers.
+      </p>
+      <table className="w-full text-sm" data-testid="building-table">
+        <thead><tr className="border-b border-border text-xs text-muted-foreground">
+          <th className="py-1.5 pr-4 text-left font-medium">Item</th>
+          <th className="py-1.5 px-3 text-right font-medium">{curLabel}</th>
+          <th className="py-1.5 px-3 text-right font-medium">{prevLabel}</th>
+          <th className="py-1.5 pl-3 text-right font-medium">Change</th>
+        </tr></thead>
+        <tbody>{lines.map(l => {
+          const ch = change(l.a, l.b, l.k)
+          return (
+            <tr key={l.key} data-line={l.key} className={cn("border-b border-border/50 last:border-0", l.strong && "font-semibold", l.sub && "text-xs text-muted-foreground")}>
+              <td className={cn("py-1.5 pr-4", l.sub && "pl-4")}>{l.label}</td>
+              <td className="py-1.5 px-3 text-right tabular-nums">{l.a == null ? l.empty(A) : usd(l.a)}</td>
+              <td className="py-1.5 px-3 text-right tabular-nums">{l.b == null ? l.empty(B) : usd(l.b)}</td>
+              <td className={cn("py-1.5 pl-3 text-right tabular-nums", TONE[ch.tone])}>{ch.diff == null ? "—" : usdS(ch.diff)}</td>
+            </tr>
+          )
+        })}</tbody>
+      </table>
+      {incomplete && (
+        <ul className="mt-2 space-y-0.5 text-[11px] text-amber-600 dark:text-amber-400" data-testid="building-missing">
+          {A.incomplete.map(m => <li key={`a-${m}`}>{curLabel}: {m}</li>)}
+          {B.incomplete.map(m => <li key={`b-${m}`}>{prevLabel}: {m}</li>)}
+        </ul>
+      )}
+    </div>
   )
 }

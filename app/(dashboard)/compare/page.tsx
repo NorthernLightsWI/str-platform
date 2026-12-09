@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation"
 import { createClient }      from "@/lib/supabase/server"
 import type { OwnershipCostRow } from "@/lib/ownership"
+import type { LongTermRent } from "@/lib/building"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { canViewFinancials, type CompareBooking, type CompareProperty } from "@/lib/compare"
 import { loadExpenseData } from "@/lib/expenses"
@@ -69,6 +70,14 @@ export default async function ComparePage() {
     monthly_mortgage: n(o.monthly_mortgage), annual_insurance: n(o.annual_insurance), annual_property_tax: n(o.annual_property_tax),
   }))
 
+  // Long-term rents (Settings -> Long-term rents), for the whole-building view. If they cannot be read (e.g. before the
+  // migration), every long-term unit shows "not entered" and the building total is incomplete.
+  const { data: rentData, error: re } = await admin.from("visible_long_term_rents").select("id, building, unit_label, monthly_rent, start_date, end_date")
+  if (re) console.error("[compare] could not read long-term rents:", re.message)
+  const rents: LongTermRent[] = (rentData ?? []).map((r: any) => ({
+    id: r.id, building: r.building, unit_label: r.unit_label, monthly_rent: Number(r.monthly_rent), start_date: r.start_date, end_date: r.end_date ?? null,
+  }))
+
   return (
     <div className="p-6 space-y-5 max-w-[1400px]">
       <div>
@@ -77,7 +86,7 @@ export default async function ComparePage() {
           Revenue, occupancy, costs and profit, year over year or month over the same month last year.
         </p>
       </div>
-      <CompareClient bookings={bookings} properties={properties} buildings={buildings} expenses={expenses} today={todayLocal()} ownership={ownership} />
+      <CompareClient bookings={bookings} properties={properties} buildings={buildings} expenses={expenses} today={todayLocal()} ownership={ownership} rents={rents} />
     </div>
   )
 }

@@ -45,6 +45,7 @@ const PROPERTY_SCOPED_TABLES = [
   "alerts",
   "booking_overrides",
   "ownership_costs",
+  "long_term_rents",
   "property_expenses",
 ]
 

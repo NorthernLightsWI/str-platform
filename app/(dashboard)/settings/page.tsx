@@ -33,6 +33,7 @@ import type { ClimatePropertyRow } from "@/components/settings/thermostat-limits
 import { LIMIT_FIELDS, LIMIT_KEYS, MIN_GAP_SETTING, type SettingsMap } from "@/lib/thermostat/limits"
 import { SETBACK_FIELDS } from "@/lib/thermostat/setback"
 import { isAutomationEnabled } from "@/lib/app-settings"
+import { todayLocal } from "@/lib/local-date"
 import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
 
 function parseSettingValue(raw: unknown): string {
@@ -58,7 +59,7 @@ export default async function SettingsPage() {
     { data: settingsData }, { data: usersData }, { data: logData },
     { data: propData }, { data: plPropData }, { data: benchPropData }, { data: comp90Data },
     { data: thermostatDeviceData }, { data: thermostatSettingsData }, { data: thermostatEventData },
-    { data: climateData }, { data: ownershipBuildingData }, { data: ownershipRowData },
+    { data: climateData }, { data: ownershipBuildingData }, { data: ownershipRowData }, { data: rentData },
   ] = await Promise.all([
     admin.from("app_settings").select("key, value"),
     admin.from("profiles").select("id, email, full_name, role, created_at").order("created_at"),
@@ -74,6 +75,8 @@ export default async function SettingsPage() {
     (admin as any).from("expense_buildings").select("building, kind, short_term_share_pct, upper_split_pct, whole_property_id, upper_property_id, lower_property_id").order("building"),
     // Empty (not an error) before the ownership_costs migration is applied.
     (admin as any).from("visible_ownership_costs").select("building, year, monthly_mortgage, mortgage_includes_escrow, annual_insurance, annual_property_tax, source, source_detail, note"),
+    // Empty (not an error) before the long_term_rents migration is applied.
+    (admin as any).from("visible_long_term_rents").select("id, building, unit_label, monthly_rent, start_date, end_date, note").order("start_date"),
   ])
 
   const rawSettings: Record<string, string> = {}
@@ -316,6 +319,17 @@ export default async function SettingsPage() {
     webhookSecretSet : !!rawSettings.seam_webhook_secret,
   }
 
+  // Long-term rents: the visible single building that is only partly short-term (Morrison, 25%).
+  const visibleBuildings = ((ownershipBuildingData as any[] | null) ?? []).filter(b => [b.whole_property_id, b.upper_property_id, b.lower_property_id].filter(Boolean)
+    .some((id: string) => !hiddenIds.includes(id)))
+  const rentBuilding: string | null = visibleBuildings.find(b => b.kind === "single" && Number(b.short_term_share_pct ?? 100) < 100)?.building ?? null
+  const rentsProps = {
+    building: rentBuilding,
+    today   : todayLocal(),
+    rows    : ((rentData as any[] | null) ?? []).filter(r => r.building === rentBuilding)
+      .map(r => ({ id: r.id, building: r.building, unit_label: r.unit_label, monthly_rent: Number(r.monthly_rent), start_date: r.start_date, end_date: r.end_date ?? null, note: r.note ?? null })),
+  }
+
   return (
     <div className="p-6 space-y-5 max-w-[900px]">
       <div>
@@ -335,6 +349,7 @@ export default async function SettingsPage() {
         plProperties={plProperties}
         benchmarkProperties={benchmarkProperties}
         thermostatProps={thermostatProps}
+        rentsProps={rentsProps}
         ownershipProps={{
           // Buildings whose listings are all hidden are left out, like the visible_* views.
           buildings: ((ownershipBuildingData as any[] | null) ?? []).filter(b => [b.whole_property_id, b.upper_property_id, b.lower_property_id].filter(Boolean)
