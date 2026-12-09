@@ -3,6 +3,10 @@
 import { revalidatePath } from "next/cache"
 import { createClient }      from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { canChangeTaskStatus, canCreateTask, canDeleteTask, knownRole, TASK_STATUSES } from "@/lib/roles"
+
+// Admins: every task. Cleaners and maintenance: only the status of tasks assigned to them (tasks.assigned_to).
+// A user with no profile or an unknown role is denied. The database enforces the same rules (RLS and a trigger).
 
 async function getUser() {
   const supabase = await createClient()
@@ -13,7 +17,7 @@ async function getUser() {
     .select("role")
     .eq("id", user.id)
     .single()
-  return { id: user.id, role: profile?.role ?? "admin" }
+  return { id: user.id, role: knownRole(profile?.role) }   // null = no profile / unknown role: denied below
 }
 
 export async function createTask(data: {
@@ -27,7 +31,7 @@ export async function createTask(data: {
 }): Promise<{ ok?: boolean; error?: string }> {
   const user = await getUser()
   if (!user) return { error: "Unauthorized" }
-  if (!["admin", "cleaner"].includes(user.role)) return { error: "Forbidden" }
+  if (!canCreateTask(user.role)) return { error: "Forbidden" }
 
   const admin = createAdminClient() as any
   const { error } = await admin.from("tasks").insert({
@@ -54,13 +58,24 @@ export async function updateTaskStatus(
 ): Promise<{ ok?: boolean; error?: string }> {
   const user = await getUser()
   if (!user) return { error: "Unauthorized" }
-  if (!["admin", "cleaner"].includes(user.role)) return { error: "Forbidden" }
+  if (!user.role) return { error: "Forbidden" }
+  if (!(TASK_STATUSES as readonly string[]).includes(status)) return { error: "Unknown status" }
 
   const admin = createAdminClient() as any
+  // Admins change any task, as before (no lookup). Anyone else only a task assigned to them.
+  if (user.role !== "admin") {
+    const { data: task, error: re } = await admin.from("visible_tasks").select("id, assigned_to").eq("id", id).maybeSingle()
+    if (re) return { error: re.message }
+    const allowed = canChangeTaskStatus(user.role, user.id, task)
+    if (!allowed.ok) return { error: allowed.error }
+  }
+
   const patch: Record<string, unknown> = { status }
   if (status === "completed") patch.completed_at = new Date().toISOString()
 
-  const { error } = await admin.from("tasks").update(patch).eq("id", id)
+  let q = admin.from("tasks").update(patch).eq("id", id)
+  if (user.role !== "admin") q = q.eq("assigned_to", user.id)   // still theirs at the moment of the write
+  const { error } = await q
   if (error) return { error: error.message }
   revalidatePath(`/properties/${propertyId}`)
   revalidatePath("/tasks")
@@ -73,7 +88,7 @@ export async function deleteTask(
 ): Promise<{ ok?: boolean; error?: string }> {
   const user = await getUser()
   if (!user) return { error: "Unauthorized" }
-  if (user.role !== "admin") return { error: "Forbidden" }
+  if (!canDeleteTask(user.role)) return { error: "Forbidden" }
 
   const admin = createAdminClient() as any
   const { error } = await admin.from("tasks").delete().eq("id", id)

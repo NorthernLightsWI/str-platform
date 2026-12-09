@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr"
 import { NextResponse, type NextRequest } from "next/server"
 import type { Database } from "@/types/database"
+import { knownRole } from "@/lib/roles"
 
 const AUTH_ROUTES         = new Set(["/login", "/signup"])
 const ADMIN_HOME          = "/overview"
@@ -51,7 +52,17 @@ export async function updateSession(request: NextRequest) {
       .eq("id", user.id)
       .single()
 
-    const role = profile?.role ?? "admin"
+    const role = knownRole(profile?.role)
+
+    // No profile or an unknown role: no access at all. They may stay on /login and /signup (no redirect loop);
+    // every other page sends them there. This used to fall back to admin.
+    if (!role) {
+      if (isAuthRoute) return supabaseResponse
+      const url = request.nextUrl.clone()
+      url.pathname = "/login"
+      url.search = "?error=no_access"
+      return NextResponse.redirect(url)
+    }
 
     // Authenticated user on an auth page → redirect to their home
     if (isAuthRoute) {

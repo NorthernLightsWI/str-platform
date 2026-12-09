@@ -1,7 +1,17 @@
+import { redirect } from "next/navigation"
+import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { isAdminRole } from "@/lib/roles"
 import { TasksClient, type TaskRow } from "@/components/tasks/tasks-client"
 
 export default async function TasksPage() {
+  // Every task, read with the service role: admins only (the middleware also keeps cleaners and maintenance out).
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) redirect("/login")
+  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).maybeSingle()
+  if (!isAdminRole(profile?.role)) redirect("/overview")
+
   const admin = createAdminClient() as any
 
   const [{ data }] = await Promise.all([

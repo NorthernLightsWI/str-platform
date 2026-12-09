@@ -2,6 +2,7 @@ import { redirect } from "next/navigation"
 import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { DashboardShell } from "@/components/dashboard-shell"
+import { knownRole } from "@/lib/roles"
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const supabase = await createClient()
@@ -16,7 +17,8 @@ export default async function DashboardLayout({ children }: { children: React.Re
     .single()
 
   const userName = profile?.full_name ?? user.email ?? "User"
-  const role     = profile?.role     ?? "admin"
+  // No profile / unknown role: the middleware already sends them to /login; never shown the admin shell.
+  const role     = knownRole(profile?.role) ?? "none"
 
   // A failed count (for example before the migration is applied) must not break every page.
   let openAlerts = 0

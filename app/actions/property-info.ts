@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache"
 import { createClient }      from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { knownRole } from "@/lib/roles"
 import { defaultStayTimes, formatTime12, propertyInfoPayload, stayTimesUpdate } from "@/lib/stay-times"
 
 // ── Auth helper ───────────────────────────────────────────────────────────────
@@ -20,7 +21,7 @@ async function getUser() {
 
   return {
     id  : user.id,
-    role: profile?.role ?? "admin",
+    role: knownRole(profile?.role) ?? "none",   // no profile / unknown role: matches no allowed role
     name: (profile?.full_name as string | null) ?? user.email ?? "Unknown",
   }
 }

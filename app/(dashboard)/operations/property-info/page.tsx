@@ -1,4 +1,5 @@
 import { createClient }      from "@/lib/supabase/server"
+import { knownRole } from "@/lib/roles"
 import { createAdminClient } from "@/lib/supabase/admin"
 import {
   PropertyInfoClient,
@@ -93,7 +94,7 @@ export default async function PropertyInfoPage() {
     admin.from("app_settings").select("key, value").in("key", ["default_checkin_time", "default_checkout_time"]),
   ])
 
-  const role    = profile?.role ?? "admin"
+  const role    = knownRole(profile?.role) ?? "none"   // no profile / unknown role: no edit buttons
   const canEdit = role === "admin" || role === "cleaner"
   // The actions check the saved role again; a missing profile gets no buttons for these.
   const canComplete = canCompleteRecurring(profile?.role)
