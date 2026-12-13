@@ -2,17 +2,19 @@
  * Seam sandbox end-to-end test.
  *
  * Run:
- *   npx ts-node --project tsconfig.json scripts/thermostat-sandbox-test.ts
- *   # or:
- *   SEAM_API_KEY=seam_test_... npx tsx scripts/thermostat-sandbox-test.ts
+ *   SEAM_SANDBOX_API_KEY=<sandbox key> npx tsx scripts/thermostat-sandbox-test.ts
  *
- * Requires SEAM_API_KEY in environment (sandbox key from console.seam.co).
- * Also needs NEXT_PUBLIC_SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for DB reads
- * when checking existing app_settings (optional — script reads env directly too).
+ * WRITES to Seam (presets, preset activation, a schedule it then deletes), so it only runs in a
+ * Sandbox workspace: the key comes from SEAM_SANDBOX_API_KEY or SEAM_API_KEY in the environment,
+ * never from the database, and the key's workspace must report is_sandbox before anything else
+ * happens. Production keys are refused (exit 2). Covered by scripts/check-seam-sandbox-guard.ts.
  */
 
 import { Seam } from "seam"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
+import { describeError, requireSandboxKey, SandboxRefusal } from "./lib/seam-sandbox"
+
+let activeKey = ""   // kept only so it can be removed from error text
 
 const limits = { heatMaxF: 72, coolMinF: 68 }
 
@@ -24,41 +26,22 @@ function log(label: string, value: unknown) {
 }
 
 async function main() {
-  // ── 1. Resolve API key ───────────────────────────────────────────────────────
-  let apiKey = process.env.SEAM_API_KEY ?? ""
-
-  if (!apiKey) {
-    // Try reading from Supabase app_settings if DB env vars are present
-    const url     = process.env.NEXT_PUBLIC_SUPABASE_URL
-    const svcKey  = process.env.SUPABASE_SERVICE_ROLE_KEY
-    if (url && svcKey) {
-      try {
-        const { createClient } = await import("@supabase/supabase-js")
-        const admin = createClient(url, svcKey, { auth: { persistSession: false } })
-        const { data } = await admin.from("app_settings").select("value").eq("key", "seam_api_key").single()
-        apiKey = typeof data?.value === "string" ? data.value.trim() : ""
-      } catch {
-        // ignore
-      }
-    }
+  // ── 1. Key from the environment only, and it must be a Sandbox workspace ─────
+  // Nothing is sent to Seam (and no SDK client exists) until this has passed.
+  let apiKey: string
+  try {
+    const ok = await requireSandboxKey()
+    apiKey = ok.key
+    activeKey = ok.key
+    console.log(SEP)
+    console.log("Seam Sandbox End-to-End Test")
+    console.log(`Workspace: ${ok.workspace.name} (Sandbox confirmed)`)
+    console.log(SEP)
+  } catch (err) {
+    const msg = err instanceof SandboxRefusal ? err.message : "Could not confirm a Sandbox workspace."
+    console.error(`\nREFUSED: ${msg}\n\nTo run this test:\n  1. Create a free sandbox workspace at console.seam.co\n  2. Copy its API key\n  3. Run:  SEAM_SANDBOX_API_KEY=<sandbox key> npx tsx scripts/thermostat-sandbox-test.ts\n`)
+    process.exit(2)
   }
-
-  if (!apiKey) {
-    console.error(`
-MISSING: SEAM_API_KEY environment variable (or seam_api_key in app_settings).
-
-To run this test:
-  1. Create a free sandbox workspace at console.seam.co
-  2. Copy the sandbox API key
-  3. Run:  SEAM_API_KEY=seam_test_... npx tsx scripts/thermostat-sandbox-test.ts
-  4. OR:   Save the key in Settings → Thermostats → Seam Connection, then run again.
-`)
-    process.exit(1)
-  }
-
-  console.log(SEP)
-  console.log("Seam Sandbox End-to-End Test")
-  console.log(SEP)
 
   const raw      = new Seam(apiKey)
   const provider = new SeamThermostatProvider(apiKey)
@@ -154,6 +137,7 @@ Then re-run this script.
 }
 
 main().catch(err => {
-  console.error("\nTEST FAILED:", err)
+  // Never print the error object: SDK errors include the request headers, and so the key.
+  console.error("\nTEST FAILED:", describeError(err, activeKey))
   process.exit(1)
 })
