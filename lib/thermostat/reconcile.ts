@@ -8,6 +8,7 @@ import { bookingOfSchedule, clampPresets, scheduleName, ScheduleMissingError, ty
 import { isAutomationEnabled } from "@/lib/app-settings"
 import { limitsOf, minGapOf, toNumOrNull } from "./limits"
 import { loadClimateConfig } from "./load"
+import { isFixedMode } from "./control-mode"
 import { longestWarmup, setbackFrom, VACANT_KEYS, warmupMinutes, weatherWindowMs, type VacantKey } from "./setback"
 import { getOutdoorTempF } from "@/lib/weather"
 import { localToUtc } from "./time"
@@ -256,6 +257,8 @@ export async function reconcileAll(
   for (const prop of propData as any[]) {
     const settings = settingsByProperty.get(prop.id)
     if (!settings?.enabled) continue
+    // Fixed temperature (monitor only): never planned, previewed or written to. Alerts watch it.
+    if (isFixedMode(settings)) continue
 
     const propThermostats = thermostatsByProperty.get(prop.id) ?? []
     if (propThermostats.length === 0) continue

@@ -16,6 +16,7 @@ import Link from "next/link"
 import { AlertSettingsCard, ClimateLimitsCard, SetbackCard, type ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
 import type { SettingsMap } from "@/lib/thermostat/limits"
 import type { SeamDevice } from "@/lib/thermostat/provider"
+import { FIXED_DEFAULT_HEAT_F, FIXED_MAX_HEAT_F, FIXED_MIN_HEAT_F, type ControlMode, type FixedHvacMode } from "@/lib/thermostat/control-mode"
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -44,6 +45,9 @@ export type ThermostatSettingsRow = {
   freeze_floor           : number
   warmup_minutes         : number
   checkout_buffer_minutes: number
+  control_mode           : ControlMode
+  fixed_heat_f           : number
+  fixed_hvac_mode        : FixedHvacMode
 }
 
 export type ThermostatEventRow = {
@@ -419,6 +423,7 @@ function PropertySettingsCard({
     vacant_heat: 58,   vacant_cool: 82,
     freeze_floor: 55,  warmup_minutes: 180,
     checkout_buffer_minutes: 0,
+    control_mode: "automatic", fixed_heat_f: FIXED_DEFAULT_HEAT_F, fixed_hvac_mode: "heat",
   }
 
   const initMap = new Map(initialSettings.map(s => [s.property_id, s]))
@@ -459,13 +464,38 @@ function PropertySettingsCard({
                 </div>
               </div>
 
-              {row.dry_run && (
+              <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
+                <div className="space-y-1">
+                  <label className="text-xs text-muted-foreground">Mode</label>
+                  <select
+                    value={row.control_mode}
+                    onChange={e => update(prop.id, "control_mode", e.target.value as ControlMode)}
+                    className="block rounded-lg border border-input bg-white px-3 py-1.5 text-sm text-gray-900 outline-none focus-visible:border-ring"
+                  >
+                    <option value="automatic">Automatic (schedules)</option>
+                    <option value="fixed">Fixed temperature (monitor only)</option>
+                  </select>
+                </div>
+                {row.control_mode === "fixed" && (
+                  <NumInput label="Fixed heat setpoint (°F)" value={row.fixed_heat_f} min={FIXED_MIN_HEAT_F} max={FIXED_MAX_HEAT_F} onChange={v => update(prop.id, "fixed_heat_f", v)} />
+                )}
+              </div>
+
+              {row.control_mode === "fixed" && (
+                <div className="flex items-center gap-1.5 text-xs text-sky-700 bg-sky-500/10 rounded-md px-2.5 py-1.5">
+                  <Thermometer className="size-3.5" />
+                  Monitor only: the app never writes to this thermostat. A critical alert opens if it is not at {row.fixed_heat_f}°F in heat mode.
+                </div>
+              )}
+
+              {row.control_mode === "automatic" && row.dry_run && (
                 <div className="flex items-center gap-1.5 text-xs text-amber-600 bg-amber-500/10 rounded-md px-2.5 py-1.5">
                   <AlertTriangle className="size-3.5" />
                   Dry-run: actions will be logged but no Seam calls made
                 </div>
               )}
 
+              {row.control_mode === "automatic" && (
               <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
                 <NumInput label="Occupied heat (°F)" value={row.occupied_heat} min={row.freeze_floor} max={90} onChange={v => update(prop.id, "occupied_heat", v)} />
                 <NumInput label="Occupied cool (°F)" value={row.occupied_cool} min={60} max={90} onChange={v => update(prop.id, "occupied_cool", v)} />
@@ -475,6 +505,7 @@ function PropertySettingsCard({
                 <NumInput label="Warm-up (min)"       value={row.warmup_minutes} min={0} max={720} onChange={v => update(prop.id, "warmup_minutes", v)} />
                 <NumInput label="Checkout buffer (min)" value={row.checkout_buffer_minutes} min={0} max={480} onChange={v => update(prop.id, "checkout_buffer_minutes", v)} />
               </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <button

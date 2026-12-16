@@ -11,7 +11,9 @@ import {
   type Limits,
 } from "@/lib/thermostat/limits"
 import { targetPairs } from "@/lib/thermostat/capabilities"
+import { fixedTargetOf, isFixedMode } from "@/lib/thermostat/control-mode"
 import { occupancyAt, type Occupancy } from "./occupancy"
+import { ALERT_TYPES } from "./types"
 import type {
   AlertDetails,
   EvaluatedAlert,
@@ -381,10 +383,60 @@ function deviceOffline(e: Env): RuleResult {
     })
 }
 
+// ── Fixed temperature (monitor only) ─────────────────────────────────────────
+
+const fmtWhen = (ms: number, tz: string) =>
+  new Date(ms).toLocaleString("en-US", { timeZone: tz, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+
+const whoChanged = (method: string | null) =>
+  method === "external" ? "at the thermostat or in the Honeywell app"
+  : method === "seam"   ? "through Seam by another app or person (this app never writes to it)"
+  : "by an unknown method"
+
+/**
+ * Fixed mode: the setpoint must be the target and the mode must be heat. Fires at once (critical)
+ * and clears by itself when the thermostat is back at the target. Unknown when there is no fresh
+ * reading: device_offline covers that, and losing telemetry never clears the alert.
+ */
+function fixedSetpointChanged(e: Env): RuleResult {
+  const type   = "fixed_setpoint_changed"
+  const target = fixedTargetOf(e.ctx.settings)
+  const wrongHeat = (heat: number | null, mode: string | null) =>
+    mode !== null && mode !== target.mode ? true : heat === null ? null : Math.abs(heat - target.heatF) >= 0.5
+  if (!e.fresh) return unknown(type, "No current reading")
+
+  const wrongMode = e.mode !== null && e.mode !== target.mode
+  const wrong     = wrongHeat(e.heat, e.mode)
+  if (wrong === null) return unknown(type, "Setpoint not reported")
+  if (!wrong) return clear(type)
+
+  const tz    = e.ctx.timezone ?? "America/Chicago"
+  const now   = wrongMode
+    ? `${e.mode} mode${e.heat !== null && e.mode !== "off" && e.mode !== "cool" ? ` at ${e.heat}°F` : ""}`
+    : `${e.heat}°F`
+  const since = streakStart(e.samples, s => wrongHeat(s.heat, s.mode), SETPOINT_CARRY_MS) ?? e.nowMs
+  // Only an adjustment from around the time it went wrong explains it.
+  const last  = e.ctx.lastAdjustment
+  const adj   = last && Date.parse(last.at) >= since - 30 * MIN_MS && Date.parse(last.at) <= e.nowMs ? last : null
+  const who  = adj
+    ? `Changed ${whoChanged(adj.method)} on ${fmtWhen(Date.parse(adj.at), tz)}.`
+    : `Who and when unknown: no change event was received; first seen in the reading of ${fmtWhen(since, tz)}.`
+  const name  = `${e.ctx.property.name} "${e.ctx.thermostat.label}" thermostat (runs the whole building)`
+
+  return result(type, "firing", "critical", `${name} was changed to ${now}, should be ${target.heatF}°F ${target.mode}. ${who}`, {
+    target_heat_f: target.heatF, target_mode: target.mode, heat_set_f: e.heat, mode: e.mode,
+    wrong_since: new Date(since).toISOString(),
+    changed_at: adj?.at ?? null, changed_by: adj ? whoChanged(adj.method) : null, method: adj?.method ?? null,
+  })
+}
+
 const RULES = [
   limitBreach, setpointOutOfBand, systemOff, scheduleDrift, repeatedAdjustments,
   freezeRisk, notReachingSetpoint, fastDrop, vacantDrift, deviceOffline,
 ]
+
+/** In fixed mode only these run; every other type is reported clear, so leftover alerts resolve. */
+const FIXED_RULES = [fixedSetpointChanged, deviceOffline, freezeRisk]
 
 // ── Evaluation ───────────────────────────────────────────────────────────────
 
@@ -424,8 +476,15 @@ export function evaluateThermostat(ctx: ThermostatContext, now: Date): Evaluated
     guest_action  : "log",
   }
 
-  return RULES.map(rule => {
-    const r = rule(env)
+  // Automatic: the usual rules, plus fixed_setpoint_changed reported clear so a leftover one resolves.
+  const results: RuleResult[] = isFixedMode(ctx.settings)
+    ? (() => {
+        const ran = FIXED_RULES.map(rule => rule(env))
+        return [...ran, ...ALERT_TYPES.filter(t => !ran.some(r => r.type === t)).map(clear)]
+      })()
+    : [...RULES.map(rule => rule(env)), clear("fixed_setpoint_changed")]
+
+  return results.map(r => {
     return {
       ...r,
       dedupe_key   : dedupeKey(r.type, ctx),

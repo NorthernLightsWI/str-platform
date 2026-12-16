@@ -120,6 +120,13 @@ export async function loadContexts(
       lastOnlineAt   : (lastOnline[0] as any)?.recorded_at ?? null,
       // Changes made through Seam are ours, not a guest's.
       adjustments    : adjustments.filter((e: any) => e.request?.method !== "seam").map((e: any) => e.occurred_at).reverse(),
+      lastAdjustment : adjustments[0] ? {
+        at    : (adjustments[0] as any).occurred_at,
+        method: typeof (adjustments[0] as any).request?.method === "string" ? (adjustments[0] as any).request.method : null,
+        heat_f: toNumOrNull((adjustments[0] as any).request?.heating_set_point_fahrenheit),
+        mode  : typeof (adjustments[0] as any).request?.hvac_mode_setting === "string" ? (adjustments[0] as any).request.hvac_mode_setting : null,
+      } : null,
+      timezone       : tz,
       outdoorTempF,
       stays          : staysFromBookings(bookings.filter((b: any) => group.includes(b.property_id)), timesFor, tz),
       activeSchedules: schedules.filter((s: any) => s.thermostat_id === t.id),

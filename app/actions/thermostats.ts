@@ -7,6 +7,7 @@ import { createSeamProvider } from "@/lib/thermostat/seam"
 import { reconcileAll } from "@/lib/thermostat/reconcile"
 import { writeAppSettings } from "@/lib/app-settings"
 import { FREEZE_FLOOR_F } from "@/lib/thermostat/limits"
+import { validateControlMode, type ControlMode, type FixedHvacMode } from "@/lib/thermostat/control-mode"
 import type { SeamDevice } from "@/lib/thermostat/provider"
 
 async function requireAdmin() {
@@ -113,9 +114,15 @@ export async function saveThermostatPropertySettings(settings: {
   freeze_floor           : number
   warmup_minutes         : number
   checkout_buffer_minutes: number
+  control_mode           : ControlMode
+  fixed_heat_f           : number
+  fixed_hvac_mode        : FixedHvacMode
 }): Promise<{ ok?: boolean; error?: string }> {
   try {
     await requireAdmin()
+
+    const modeError = validateControlMode(settings)
+    if (modeError) return { error: modeError }
 
     const temps = [settings.occupied_heat, settings.occupied_cool, settings.vacant_heat, settings.vacant_cool, settings.freeze_floor]
     if (!temps.every(Number.isFinite)) return { error: "Temperatures must be numbers" }
@@ -130,9 +137,18 @@ export async function saveThermostatPropertySettings(settings: {
     }
 
     const admin = createAdminClient()
-    const { error } = await (admin as any)
-      .from("thermostat_settings")
-      .upsert(settings, { onConflict: "property_id" })
+    const upsert = (row: Record<string, unknown>) =>
+      (admin as any).from("thermostat_settings").upsert(row, { onConflict: "property_id" })
+    let { error } = await upsert(settings)
+    // Before migration 20261215000001 the mode columns do not exist. Automatic is what an absent
+    // column means, so save without them; Fixed cannot be stored yet.
+    if (error && /control_mode|fixed_heat_f|fixed_hvac_mode/.test(error.message ?? "")) {
+      if (settings.control_mode === "fixed") {
+        return { error: "Fixed mode needs database migration 20261215000001_thermostat_fixed_mode.sql, which is not applied yet" }
+      }
+      const { control_mode: _m, fixed_heat_f: _h, fixed_hvac_mode: _v, ...rest } = settings
+      ;({ error } = await upsert(rest))
+    }
     if (error) return { error: error.message }
     revalidatePath("/settings")
     return { ok: true }

@@ -1251,9 +1251,12 @@ export type Database = {
       thermostat_settings: {
         Row: {
           checkout_buffer_minutes: number
+          control_mode: string
           created_at: string
           dry_run: boolean
           enabled: boolean
+          fixed_heat_f: number
+          fixed_hvac_mode: string
           freeze_floor: number
           id: string
           occupied_cool: number
@@ -1266,9 +1269,12 @@ export type Database = {
         }
         Insert: {
           checkout_buffer_minutes?: number
+          control_mode?: string
           created_at?: string
           dry_run?: boolean
           enabled?: boolean
+          fixed_heat_f?: number
+          fixed_hvac_mode?: string
           freeze_floor?: number
           id?: string
           occupied_cool?: number
@@ -1281,9 +1287,12 @@ export type Database = {
         }
         Update: {
           checkout_buffer_minutes?: number
+          control_mode?: string
           created_at?: string
           dry_run?: boolean
           enabled?: boolean
+          fixed_heat_f?: number
+          fixed_hvac_mode?: string
           freeze_floor?: number
           id?: string
           occupied_cool?: number
@@ -1403,9 +1412,12 @@ export type Database = {
       visible_thermostat_settings: {
         Row: {
           checkout_buffer_minutes: number
+          control_mode: string
           created_at: string
           dry_run: boolean
           enabled: boolean
+          fixed_heat_f: number
+          fixed_hvac_mode: string
           freeze_floor: number
           id: string
           occupied_cool: number

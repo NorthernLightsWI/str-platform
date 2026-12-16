@@ -27,6 +27,7 @@ import { diffSchedules, planWindows } from "../lib/thermostat/schedule-plan"
 import { SeamThermostatProvider } from "../lib/thermostat/seam"
 import { SimulatedThermostatProvider } from "../lib/thermostat/simulated"
 import { localToUtc } from "../lib/thermostat/time"
+import { controlModeOf, fixedTargetOf, validateControlMode } from "../lib/thermostat/control-mode"
 import { ScheduleMissingError, type DeviceState } from "../lib/thermostat/provider"
 import { FakeSupabase } from "./lib/fake-supabase"
 
@@ -1921,6 +1922,162 @@ async function endpointAuth() {
   Object.assign(process.env, keep)
 }
 
+// ── Fixed temperature (monitor only) ─────────────────────────────────────────
+const FIXED = { control_mode: "fixed", fixed_heat_f: 68, fixed_hvac_mode: "heat" }
+/** Details as the engine writes them, for alerts planted as leftovers. */
+const leftover = (message: string) => ({ message, guest_action: "log", setpoint: { heat_f: null, cool_f: null }, indoor_temp_f: null, outdoor_temp_f: null, band: null, limits: null, scheduled_setpoint: null })
+
+/** A live, enabled world (master on, dry-run off) with a booking ahead, so automatic mode would write. */
+function liveWorld(props: Record<string, Record<string, unknown>>) {
+  const w = newWorld(); setting(w, "thermostat_automation_enabled", true); setting(w, "seam_workspace_mode", "production")
+  for (const [p, patch] of Object.entries(props)) {
+    addProperty(w, p); addThermostat(w, `t-${p}`, p); addSettings(w, p, patch)
+    w.db.add("property_operational_info", { property_id: p, check_in_time: "16:00:00", check_out_time: "11:00:00" })
+    w.db.add("bookings", { id: `b-${p}`, property_id: p, arrival: "2026-01-16", departure: "2026-01-20", status: "confirmed", is_block: false })
+  }
+  return w
+}
+async function runReconcile(w: World, dry = false) {
+  w.provider.writes.length = 0
+  w.provider.clock = NOW.getTime()
+  const results = await reconcileAll(dry, { admin: w.admin, provider: w.provider, now: NOW, sleep: async () => {}, outdoor: async () => null })
+  const writesFor = (p: string) => w.provider.writes.filter(x => x.device_id === `dev-t-${p}`).map(x => x.op).join(",") || "none"
+  return { results, writesFor }
+}
+const rowsFor = (w: World, table: string, p: string) =>
+  w.db.rows(table).filter(r => r.property_id === p || r.metadata?.thermostat_id === `t-${p}`).length
+
+async function fixedMode() {
+  // 1. Reconcile never touches a fixed thermostat: no presets, fallback, schedules or setpoints.
+  {
+    const w = liveWorld({ fixed: FIXED })
+    const live = await runReconcile(w)
+    check("fixed mode", "live run: device writes", "none", live.writesFor("fixed"))
+    check("fixed mode", "live run: not in the results", 0, live.results.filter(r => r.property_id === "fixed").length)
+    check("fixed mode", "live run: no schedule rows, events or sync_log", "0/0/0",
+      `${rowsFor(w, "thermostat_schedules", "fixed")}/${rowsFor(w, "thermostat_events", "fixed")}/${rowsFor(w, "sync_log", "fixed")}`)
+    const preview = await runReconcile(w, true)
+    check("fixed mode", "Preview (forced dry run) does not list it", 0, preview.results.filter(r => r.property_id === "fixed").length)
+    check("fixed mode", "Preview: no writes, no rows", "none, 0", `${preview.writesFor("fixed")}, ${rowsFor(w, "thermostat_events", "fixed")}`)
+    // A schedule the app made before the switch is left exactly as it is: no delete, no end, no fallback change.
+    w.provider.schedules.set("old", { seam_schedule_id: "old", device_id: "dev-t-fixed", name: "Booking b-fixed", preset: "occupied",
+      starts_at: "2026-01-16T22:00:00.000Z", ends_at: "2026-01-20T17:00:00.000Z" } as any)
+    const again = await runReconcile(w)
+    check("fixed mode", "schedule left from automatic mode is not touched", "none, 1 on device", `${again.writesFor("fixed")}, ${[...w.provider.schedules.values()].filter((s: any) => s.device_id === "dev-t-fixed").length} on device`)
+  }
+
+  // 2. Automatic is unchanged: no mode, "automatic", or a typo all behave exactly like before.
+  {
+    const ops = async (patch: Record<string, unknown>) => {
+      const w = liveWorld({ p: patch }); const r = await runReconcile(w)
+      return `${r.writesFor("p")} | ${r.results[0]?.actions.map(a => `${a.type} ${a.starts_at}>${a.ends_at}`).join(",")}`
+    }
+    const before = await ops({})   // the settings row as it is today, without the new columns
+    check("fixed mode", "automatic (no column yet) still writes presets and the schedule", true, /ensurePresets/.test(before) && /createSchedule/.test(before))
+    check("fixed mode", "control_mode automatic = same writes as before", before, await ops({ control_mode: "automatic", fixed_heat_f: 68, fixed_hvac_mode: "heat" }))
+    check("fixed mode", "unknown control_mode is treated as automatic", before, await ops({ control_mode: "Fixed " }))
+    // A fixed property next door changes nothing for the others.
+    const mixed = liveWorld({ a: {}, fixed: FIXED, b: { control_mode: "automatic" } })
+    const m = await runReconcile(mixed)
+    check("fixed mode", "mixed: automatic neighbours written as before", `${before.split(" | ")[0]} ${before.split(" | ")[0]} none`,
+      `${m.writesFor("a")} ${m.writesFor("b")} ${m.writesFor("fixed")}`)
+  }
+
+  // 3. Alerts. Fixed at 68 heat: quiet when right, critical at once when changed, clears when back.
+  {
+    const w = newWorld(); addProperty(w, "p1", { internal_name: "309 Morrison (Unit 1) - Weekly" })
+    w.db.add("thermostats", { id: "t1", property_id: "p1", seam_device_id: "dev-t1", label: "Basement" }); w.provider.setDevice("dev-t1")
+    addSettings(w, "p1", FIXED)
+    // Leftovers from automatic mode: wrong-vs-plan alerts that must not keep being raised.
+    for (const type of ["schedule_drift", "setpoint_out_of_band", "vacant_drift"]) {
+      w.db.add("alerts", { type, severity: "info", property_id: "p1", thermostat_id: "t1", dedupe_key: `${type}:thermostat:t1`,
+        details: leftover("left over"), opened_at: at(120).toISOString(), resolved_at: null, acknowledged_at: null, notified_at: null })
+    }
+    await feed(w, "t1", steady(60, { heat: 68, mode: "heat", indoor: 68 }).filter(s => s.ago >= 10))
+    await evaluate(w, 20)
+    check("fixed alert", "at 68 heat: no fixed alert", "none", sev(w, "fixed_setpoint_changed"))
+    check("fixed alert", "leftover schedule-drift / plan alerts resolved", "none", open(w).map(a => a.type).join(",") || "none")
+
+    // Someone turns it down at the thermostat: the webhook stores it and the evaluation fires.
+    const ev = (id: string, ago: number, extra: Record<string, unknown>) =>
+      ingestSeamEvent(w.admin, { event_id: id, event_type: "thermostat.manually_adjusted", device_id: "dev-t1", occurred_at: at(ago).toISOString(), method: "external", ...extra }, { now: at(ago), outdoor: async () => 20 })
+    await ev("adj-1", 5, { heating_set_point_fahrenheit: 64, hvac_mode_setting: "heat" })
+    await evaluate(w, 20)
+    const a = open(w, "fixed_setpoint_changed")[0]
+    check("fixed alert", "webhook change to 64: critical", "critical", sev(w, "fixed_setpoint_changed"))
+    check("fixed alert", "message says what, target, who and when",
+      `309 Morrison (Unit 1) - Weekly "Basement" thermostat (runs the whole building) was changed to 64°F, should be 68°F heat. Changed at the thermostat or in the Honeywell app on Jan 15, 11:55 AM.`,
+      a?.details.message)
+    check("fixed alert", "only the fixed alert is open (no schedule drift, no plan alerts)", "fixed_setpoint_changed", open(w).map(x => x.type).join(","))
+    check("fixed alert", "critical alert is due for email when email is on", "send",
+      decideNotification(a as any, { alerts_notifications_enabled: true, alerts_email: "ops@example.com" }, NOW))
+
+    // Mode switched off: still the same alert, now naming the mode.
+    await ev("adj-2", 3, { hvac_mode_setting: "off" })
+    await evaluate(w, 20)
+    check("fixed alert", "mode off: same alert, updated text", "1, off mode",
+      `${open(w, "fixed_setpoint_changed").length}, ${/changed to off mode/.test(open(w, "fixed_setpoint_changed")[0]?.details.message) ? "off mode" : open(w, "fixed_setpoint_changed")[0]?.details.message}`)
+
+    // Back to 68 heat on the next poll: clears by itself.
+    await feed(w, "t1", [{ ago: 0, heat: 68, mode: "heat", indoor: 66 }])
+    await evaluate(w, 20)
+    check("fixed alert", "back at 68 heat: resolved by itself", "none, 1 resolved",
+      `${sev(w, "fixed_setpoint_changed")}, ${w.db.rows("alerts").filter(x => x.type === "fixed_setpoint_changed" && x.resolved_at).length} resolved`)
+  }
+  {
+    // Changed with no webhook (seen only by the 30-minute poll): who and when unknown.
+    const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1", FIXED)
+    await feed(w, "t1", [...steady(90, { heat: 68, mode: "heat" }).filter(s => s.ago >= 30), { ago: 0, heat: 72, mode: "heat" }])
+    await evaluate(w)
+    check("fixed alert", "poll sees 72: critical", "critical", sev(w, "fixed_setpoint_changed"))
+    check("fixed alert", "no event: says who and when are unknown", true, /changed to 72°F, should be 68°F heat\. Who and when unknown: .*Jan 15, 12:00 PM/.test(open(w, "fixed_setpoint_changed")[0]?.details.message))
+  }
+  {
+    // heat_cool at 68 is still the wrong mode; cool mode too.
+    for (const mode of ["heat_cool", "cool"]) {
+      const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1", FIXED)
+      await feed(w, "t1", [{ ago: 0, heat: 68, mode }])
+      await evaluate(w)
+      check("fixed alert", `mode ${mode} at 68: critical`, "critical", sev(w, "fixed_setpoint_changed"))
+    }
+    // A different target is honoured.
+    const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1", { ...FIXED, fixed_heat_f: 70 })
+    await feed(w, "t1", [{ ago: 0, heat: 70, mode: "heat" }])
+    await evaluate(w)
+    check("fixed alert", "target 70, at 70 heat: no alert", "none", sev(w, "fixed_setpoint_changed"))
+  }
+  {
+    // Offline still alerts in fixed mode; stale data neither opens nor clears the fixed alert.
+    const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1", FIXED)
+    await feed(w, "t1", [{ ago: 400, heat: 64, mode: "heat" }])
+    await evaluate(w)
+    check("fixed alert", "no contact for 6h+: device_offline critical", "critical", sev(w, "device_offline"))
+    check("fixed alert", "stale reading: fixed alert not opened", "none", sev(w, "fixed_setpoint_changed"))
+  }
+  {
+    // Automatic properties never get the fixed alert, whatever the setpoint.
+    const w = newWorld(); addProperty(w, "p1"); addThermostat(w, "t1", "p1"); addSettings(w, "p1")
+    await feed(w, "t1", [{ ago: 0, heat: 60, mode: "off" }])
+    await evaluate(w)
+    check("fixed alert", "automatic property at 60 / off: no fixed alert", "none", sev(w, "fixed_setpoint_changed"))
+    // Switching back to automatic resolves a leftover fixed alert.
+    w.db.add("alerts", { type: "fixed_setpoint_changed", severity: "critical", property_id: "p1", thermostat_id: "t1", dedupe_key: "fixed_setpoint_changed:thermostat:t1",
+      details: leftover("x"), opened_at: at(30).toISOString(), resolved_at: null, acknowledged_at: null, notified_at: null })
+    await evaluate(w)
+    check("fixed alert", "back to automatic: leftover fixed alert resolved", "none", sev(w, "fixed_setpoint_changed"))
+  }
+
+  // 4. Settings validation.
+  const ok = { control_mode: "fixed", fixed_heat_f: 68, fixed_hvac_mode: "heat" }
+  check("fixed settings", "fixed 68 heat is valid", "null", String(validateControlMode(ok)))
+  check("fixed settings", "automatic is valid", "null", String(validateControlMode({ ...ok, control_mode: "automatic" })))
+  check("fixed settings", "unknown mode refused", true, validateControlMode({ ...ok, control_mode: "manual" }) !== null)
+  check("fixed settings", "setpoint 90 refused", true, validateControlMode({ ...ok, fixed_heat_f: 90 }) !== null)
+  check("fixed settings", "setpoint 68.5 refused", true, validateControlMode({ ...ok, fixed_heat_f: 68.5 }) !== null)
+  check("fixed settings", "cool mode refused", true, validateControlMode({ ...ok, fixed_hvac_mode: "cool" }) !== null)
+  check("fixed settings", "missing columns read as automatic 68 heat", "automatic 68 heat", `${controlModeOf({})} ${fixedTargetOf({}).heatF} ${fixedTargetOf({}).mode}`)
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────
 async function main() {
   await rules()
@@ -1938,6 +2095,7 @@ async function main() {
   await weather()
   await notifications()
   await endpointAuth()
+  await fixedMode()
 
   check("coverage", "every rule opened at least once", ALERT_TYPES.length, ALERT_TYPES.filter(t => typesOpened.has(t)).length)
   check("coverage", `complete, log-only details (${alertsChecked} checks)`, 0, detailsMissing)

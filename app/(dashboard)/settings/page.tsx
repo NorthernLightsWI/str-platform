@@ -32,6 +32,7 @@ import {
 import type { ClimatePropertyRow } from "@/components/settings/thermostat-limits-cards"
 import { LIMIT_FIELDS, LIMIT_KEYS, MIN_GAP_SETTING, type SettingsMap } from "@/lib/thermostat/limits"
 import { SETBACK_FIELDS } from "@/lib/thermostat/setback"
+import { controlModeOf, fixedTargetOf } from "@/lib/thermostat/control-mode"
 import { isAutomationEnabled } from "@/lib/app-settings"
 import { todayLocal } from "@/lib/local-date"
 import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
@@ -277,6 +278,9 @@ export default async function SettingsPage() {
     freeze_floor           : s.freeze_floor  ?? 55,
     warmup_minutes         : s.warmup_minutes ?? 180,
     checkout_buffer_minutes: s.checkout_buffer_minutes ?? 0,
+    control_mode           : controlModeOf(s),
+    fixed_heat_f           : fixedTargetOf(s).heatF,
+    fixed_hvac_mode        : fixedTargetOf(s).mode,
   }))
 
   const thermostatEvents: ThermostatEventRow[] = ((thermostatEventData ?? []) as any[]).map((e: any) => ({

@@ -16,6 +16,7 @@ export const ALERT_TYPES = [
   "fast_drop",
   "vacant_drift",
   "device_offline",
+  "fixed_setpoint_changed",
 ] as const
 export type ThermostatAlertType = (typeof ALERT_TYPES)[number]
 
@@ -30,6 +31,7 @@ export const ALERT_LABELS: Record<ThermostatAlertType, string> = {
   fast_drop            : "Fast temperature drop",
   vacant_drift         : "Vacant unit too cold",
   device_offline       : "Device offline",
+  fixed_setpoint_changed: "Fixed thermostat changed",
 }
 
 export const SEVERITY_RANK: Record<Severity, number> = { info: 0, warning: 1, critical: 2 }
@@ -60,6 +62,9 @@ export type ThermostatPropertySettings = {
   vacant_heat   : number
   vacant_cool   : number
   freeze_floor  : number
+  control_mode   ?: string | null   // "fixed" = monitor only; anything else is automatic
+  fixed_heat_f   ?: number | null
+  fixed_hvac_mode?: string | null
 }
 
 /** Everything the rules need for one thermostat. Built from the DB or from the simulator. */
@@ -71,6 +76,9 @@ export type ThermostatContext = {
   readings       : Reading[]        // ascending by recorded_at
   lastOnlineAt   : string | null    // newest reading with online = true, however old
   adjustments    : string[]         // manual adjustments made outside the app
+  /** Newest thermostat.manually_adjusted event of any method: who and when, for the fixed-mode alert. */
+  lastAdjustment?: { at: string; method: string | null; heat_f: number | null; mode: string | null } | null
+  timezone      ?: string
   outdoorTempF   : number | null    // current weather, null when unknown
   stays          : Stay[]           // whole unit
   activeSchedules: { starts_at: string; ends_at: string }[]
