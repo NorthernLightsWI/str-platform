@@ -33,7 +33,7 @@ const ADMIN = "00000000-0000-0000-0000-000000000001"
 const CLEAN = "00000000-0000-0000-0000-000000000002"
 const OTHER = "00000000-0000-0000-0000-000000000003"
 const MAINT = "00000000-0000-0000-0000-000000000004"
-const SECRETS = ["seam_api_key", "pricelabs_api_key", "resend_api_key", "ownerrez_api_token", "ownerrez_oauth_token", "seam_webhook_secret", "sync_secret"]
+const SECRETS = ["seam_api_key", "pricelabs_api_key", "resend_api_key", "ownerrez_api_token", "ownerrez_oauth_token", "anthropic_api_key", "seam_webhook_secret", "sync_secret"]
 
 async function database({ withGuard }) {
   const db = new PGlite()
@@ -54,8 +54,8 @@ async function database({ withGuard }) {
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;`)
   for (const f of readdirSync(MIGS).filter(f => f.endsWith(".sql")).sort()) {
     if (f === GUARD && !withGuard) continue
-    // These need pg_cron and pg_net (not in PGlite); see check-thermostat-scheduler.ts and check-ownerrez-sync-schedule.ts
-    if (f.includes("thermostat_scheduler") || f.includes("ownerrez_sync_schedule")) continue
+    // These need pg_cron and pg_net (not in PGlite); see check-thermostat-scheduler.ts, check-ownerrez-sync-schedule.ts, check-guest-feedback-scan.ts
+    if (f.includes("thermostat_scheduler") || f.includes("ownerrez_sync_schedule") || f.includes("guest_feedback_schedule")) continue
     const sql = readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, "")
     try { await db.exec(sql) } catch (e) { throw new Error(`${f}: ${e.message}`) }
   }
@@ -154,6 +154,8 @@ check("  role is now", "cleaner", await roleOf(db, OTHER))
 check("SQL editor (postgres, nobody signed in)", "1 row(s)", outcome(await setRole("postgres", null, OTHER, "maintenance")))
 check("postgres on behalf of a cleaner (definer function)", DENIED, outcome(await setRole("postgres", CLEAN, CLEAN, "admin")))
 check("admin reads secret rows", SECRETS.length, await secretsSeen(db, "authenticated", ADMIN))
+check("secret-name rule covers the OwnerRez OAuth token and the Anthropic key", "true true",
+  (await as(db, "postgres", null, "SELECT app_setting_is_secret('ownerrez_oauth_token') AS a, app_setting_is_secret('anthropic_api_key') AS b")).rows.map(r => `${r.a} ${r.b}`)[0])
 check("admin demotes themselves", "1 row(s)", outcome(await setRole("authenticated", ADMIN, ADMIN, "cleaner")))
 check("  demoted admin cannot promote themselves back", DENIED, outcome(await setRole("authenticated", ADMIN, ADMIN, "admin")))
 check("  demoted admin reads secret rows", 0, await secretsSeen(db, "authenticated", ADMIN))

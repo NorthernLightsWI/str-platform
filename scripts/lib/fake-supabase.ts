@@ -6,6 +6,8 @@ type Row = Record<string, any>
 export class FakeSupabase {
   tables: Record<string, Row[]> = {}
   private seq = 1
+  /** Optional: refuse an insert like a database constraint would (return the error), or null to allow it. */
+  beforeInsert: ((table: string, row: Row) => { code: string; message: string } | null) | null = null
 
   rows(table: string): Row[] {
     return (this.tables[table] ??= [])
@@ -40,6 +42,8 @@ export class FakeSupabase {
     const val = (r: Row, c: string) => (r[c] === undefined ? null : r[c])
 
     const insertOne = (row: Row): { error: any; row?: Row } => {
+      const refused = this.beforeInsert?.(name, row)
+      if (refused) return { error: refused }
       if (name === "alerts" && this.rows("alerts").some(a => a.dedupe_key === row.dedupe_key && !a.resolved_at)) {
         return { error: { code: "23505", message: "duplicate key" } }
       }
@@ -58,6 +62,9 @@ export class FakeSupabase {
           if (r.error) return { data: null, error: r.error }
           out.push(r.row!)
         }
+        // .single() / .maybeSingle() after an insert return the row itself, like Supabase
+        if (one === "single") return out.length === 1 ? { data: { ...out[0] }, error: null } : { data: null, error: { message: `expected 1 row, got ${out.length}` } }
+        if (one === "maybe")  return { data: out[0] ? { ...out[0] } : null, error: null }
         return { data: out, error: null }
       }
       let rows = this.view(name).filter(r => filters.every(f => f(r)))

@@ -13,6 +13,7 @@
   "prefixes": [
     "supabase/migrations/",
     "scripts/",
-    "lib/sync/"
+    "lib/sync/",
+    "lib/guest-feedback/"
   ]
 }

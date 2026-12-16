@@ -4,14 +4,19 @@
 // Read-only test that the OwnerRez OAuth token (read-only app) can read guest threads and messages.
 //   1. GET /v2/threads              -> number of threads returned and their date range
 //   2. GET /v2/messages?threadId=X  -> number of messages in ONE thread (the first one returned)
-//   3. the field names of both responses (names and value types only) and whether new messages can be told apart
-//      from old ones by a timestamp or an increasing id, for planning the next step
+//   3. whether /v2/threads accepts limit=100 (count and the echoed limit only)
+//   4. the distinct from_role values across the messages of every thread on the first page (values only; anything
+//      that does not look like a role word is shown as "[unexpected value, not shown]"), with a count per value
+//   (1 and 2 also print the field names of both responses (names and value types only) and whether new messages can be told apart
+//      from old ones by a timestamp or an increasing id)
 //
 // Safety:
 //   - The token is read from app_settings.ownerrez_oauth_token (admin-only, set in Settings > Integrations > OwnerRez)
 //     with the service key from .env.local. It is never printed or logged; errors are scrubbed of it.
-//   - GET only, to https://api.ownerrez.com only. First page only (no paging), two requests in total.
-//   - Prints no names, emails, phone numbers, message text, thread or message ids. Only counts, dates, field names.
+//   - GET only, to https://api.ownerrez.com only. First pages only (no paging): 3 requests plus one per thread on the
+//     first page (about 20), a quarter second apart; stops at a rate limit.
+//   - Prints no names, emails, phone numbers, message text, thread or message ids. Only counts, dates, field names
+//     and from_role values.
 //   - Stores nothing: no database writes, no files.
 
 import { readFileSync } from "fs"
@@ -96,8 +101,10 @@ function itemsOf(body: any): any[] {
 const topShape = (body: any) => (body && typeof body === "object" && !Array.isArray(body))
   ? Object.entries(body).map(([k, v]) => `${k}: ${typeOf(v)}`).join(", ") : Array.isArray(body) ? "(a bare array)" : typeOf(body)
 
+
 /** The check itself. log receives every printed line, so the self-test can inspect them. */
-export async function runCheck(token: string, fetcher: Fetcher, log: (s: string) => void): Promise<{ threads: number; messages: number | null }> {
+export type CheckResult = { threads: number; messages: number | null; limitOk?: boolean | null; roles?: string[] }
+export async function runCheck(token: string, fetcher: Fetcher, log: (s: string) => void, pause: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms))): Promise<CheckResult> {
   const scrub = (s: string) => (token ? s.split(token).join("[token]") : s)
   const say = (s: string) => log(scrub(s))
   const get = async (path: string) => {
@@ -131,7 +138,51 @@ export async function runCheck(token: string, fetcher: Fetcher, log: (s: string)
   say(`   response top level: ${topShape(mBody)}`)
   say(`   message fields:\n${showShape(collectShape(messages))}`)
   for (const l of newVsOld(messages)) say(`   messages, new vs old: ${l}`)
-  return { threads: threads.length, messages: messages.length }
+  // 3. Does /v2/threads accept limit=100 (the scan asks for it)? Counts and the echoed limit only.
+  say("3. GET /v2/threads?limit=100 (first page only)")
+  let limitOk: boolean | null = null
+  try {
+    const lBody = await get("/v2/threads?limit=100")
+    const n = itemsOf(lBody).length
+    limitOk = true
+    say(`   accepted: ${n} threads returned (default page: ${threads.length})${typeof lBody?.limit === "number" ? `; response limit = ${lBody.limit}` : ""}${lBody?.next_page_url ? "; more pages exist" : ""}`)
+  } catch (e) {
+    limitOk = false
+    say(`   NOT accepted: ${e instanceof Error ? e.message : String(e)}`)
+  }
+
+  // 4. The distinct from_role values across the messages of every thread on the first page. Values only, and only
+  //    if they look like a role word (anything else is counted as "[unexpected value, not shown]").
+  say(`4. from_role values across the messages of the ${threads.length} threads on the first page (one GET per thread with limit=100, first page of messages)`)
+  const roles = new Map<string, number>()
+  let read = 0, failed = 0, msgs = 0, maxPerThread = 0, cutOff = 0, withMore = 0
+  const pageLimits = new Set<number>()
+  for (const t of threads) {
+    if (t?.id == null) continue
+    try {
+      const b = await get(`/v2/messages?threadId=${encodeURIComponent(String(t.id))}&limit=100`)
+      read++
+      const got = itemsOf(b).length
+      if (typeof b?.limit === "number") pageLimits.add(b.limit)
+      maxPerThread = Math.max(maxPerThread, got)
+      if (typeof t?.message_count === "number" && t.message_count > got) cutOff++
+      if (b?.next_page_url) withMore++
+      for (const m of itemsOf(b)) {
+        msgs++
+        const v = m?.from_role
+        const label = v === undefined ? "(missing)" : v === null ? "(null)" : typeof v === "string" && /^[A-Za-z][A-Za-z _-]{0,29}$/.test(v) ? JSON.stringify(v) : "[unexpected value, not shown]"
+        roles.set(label, (roles.get(label) ?? 0) + 1)
+      }
+    } catch (e) {
+      failed++
+      if (/HTTP 429/.test(e instanceof Error ? e.message : "")) { say("   rate limited; stopping here"); break }
+    }
+    await pause(250)
+  }
+  say(`   threads read: ${read}${failed ? `, failed: ${failed}` : ""}; messages: ${msgs}`)
+  say(`   paging: most messages in one thread: ${maxPerThread}; response limit: ${[...pageLimits].join(", ") || "not given"}; threads with more messages than the first page returned: ${cutOff} (by message_count), ${withMore} (by next_page_url)`)
+  for (const [v, n] of [...roles.entries()].sort((a, b) => b[1] - a[1])) say(`   from_role ${v}: ${n} messages`)
+  return { threads: threads.length, messages: messages.length, limitOk, roles: [...roles.keys()] }
 }
 
 // ── Token from the database (service key from .env.local) ───────────────────
@@ -155,37 +206,50 @@ async function readToken(): Promise<string> {
 // ── Offline self-test: fake guest data must never reach the output ──────────
 async function selfTest() {
   const TOKEN = "oauth_SECRET_should_never_print"
-  const PII = ["Jane Guestperson", "jane@example.com", "+1 920 555 0100", "Hi, what is the door code?", "Late checkout please", "777001", "888001"]
+  const PII = ["Jane Guestperson", "jane@example.com", "+1 920 555 0100", "Hi, what is the door code?", "Late checkout please", "777001", "888001", "Jane <jane@example.com>"]
   const thread = (id: number, created: string, updated: string) => ({ id, guest: { name: "Jane Guestperson", email: "jane@example.com", phone: "+1 920 555 0100" }, subject: "Late checkout please", created_utc: created, updated_utc: updated, booking_id: 12345 })
-  const msg = (id: number, sent: string) => ({ id, thread_id: 777001, body: "Hi, what is the door code?", from: "jane@example.com", sent_utc: sent, is_from_guest: true })
+  const msg = (id: number, sent: string, from_role: unknown) => ({ id, thread_id: 777001, body: "Hi, what is the door code?", from: "jane@example.com", sent_utc: sent, is_from_guest: true, from_role })
   const calls: { url: string; method: string; auth: string }[] = []
+  let limitStatus = 200
   const fake: Fetcher = async (url, init) => {
     calls.push({ url, method: init.method, auth: init.headers.Authorization })
     const u = new URL(url)
+    if (u.pathname === "/v2/threads" && u.searchParams.get("limit") && limitStatus !== 200) return { ok: false, status: limitStatus, json: async () => ({ message: "limit must be 50 or less" }) }
+    const tid = u.searchParams.get("threadId")
     const body = u.pathname === "/v2/threads"
-      ? { count: 3, items: [thread(777001, "2026-12-10T10:00:00Z", "2026-12-15T09:00:00Z"), thread(777002, "2026-11-01T10:00:00Z", "2026-11-02T10:00:00Z"), thread(777003, "2025-06-01T10:00:00Z", "2025-06-01T12:00:00Z")], next_page_url: null }
-      : { count: 2, items: [msg(888001, "2026-12-10T10:00:00Z"), msg(888002, "2026-12-15T09:00:00Z")] }
+      ? { count: 3, limit: Number(u.searchParams.get("limit") ?? 20), items: [thread(777001, "2026-12-10T10:00:00Z", "2026-12-15T09:00:00Z"), thread(777002, "2026-11-01T10:00:00Z", "2026-11-02T10:00:00Z"), thread(777003, "2025-06-01T10:00:00Z", "2025-06-01T12:00:00Z")], next_page_url: null }
+      : tid === "777001" ? { count: 2, items: [msg(888001, "2026-12-10T10:00:00Z", "guest"), msg(888002, "2026-12-15T09:00:00Z", "host")] }
+      : tid === "777002" ? { count: 2, items: [msg(888003, "2026-11-01T10:00:00Z", "guest"), msg(888004, "2026-11-01T11:00:00Z", "Jane <jane@example.com>")] }
+      : { count: 1, items: [{ id: 888005, body: "Late checkout please", date_utc: "2025-06-01T10:00:00Z" }] }
     return { ok: true, status: 200, json: async () => body }
   }
   const out: string[] = []
-  const r = await runCheck(TOKEN, fake, s => out.push(s))
+  const nap = async () => {}
+  const r = await runCheck(TOKEN, fake, s => out.push(s), nap)
   const text = out.join("\n")
   const results: [string, boolean][] = [
     ["3 threads and 2 messages counted", r.threads === 3 && r.messages === 2],
-    ["two GET requests, both to api.ownerrez.com, with a Bearer token", calls.length === 2 && calls.every(c => c.method === "GET" && c.url.startsWith(ORIGIN + "/v2/") && c.auth === `Bearer ${TOKEN}`)],
+    ["GET only, all to api.ownerrez.com, with a Bearer token: 3 + one per thread", calls.length === 6 && calls.every(c => c.method === "GET" && c.url.startsWith(ORIGIN + "/v2/") && c.auth === `Bearer ${TOKEN}`)],
     ["messages asked for the first thread", calls[1]?.url === `${ORIGIN}/v2/messages?threadId=777001`],
     ["date range reported", /created_utc: 2025-06-01 to 2026-12-10/.test(text)],
     ["field names reported (nested too)", /guest\.email: string/.test(text) && /body: string/.test(text) && /sent_utc: date-string/.test(text)],
     ["new vs old: ids increase with the timestamp", /messages, new vs old: ids increase with "sent_utc"/.test(text)],
+    ["limit=100 accepted, echoed limit reported", r.limitOk === true && /accepted: 3 threads returned \(default page: 3\); response limit = 100/.test(text)],
+    ["from_role: distinct values with counts", /from_role "guest": 2 messages/.test(text) && /from_role "host": 1 messages/.test(text) && /from_role \(missing\): 1 messages/.test(text)],
+    ["an odd from_role (a name and email) is not shown", /from_role \[unexpected value, not shown\]: 1 messages/.test(text)],
     ["the token never appears", !text.includes(TOKEN)],
     ["no names, emails, phones, text or ids appear", PII.every(p => !text.includes(p))],
   ]
+  // limit=100 refused: reported as not accepted, the rest still runs
+  limitStatus = 400; out.length = 0
+  const r2 = await runCheck(TOKEN, fake, s => out.push(s), nap)
+  results.push(["limit=100 refused: reported, the check goes on", r2.limitOk === false && /NOT accepted: GET \/v2\/threads returned HTTP 400/.test(out.join("\n")) && (r2.roles?.length ?? 0) > 0])
   // An HTTP error mentioning the token is scrubbed
   const errOut: string[] = []
   const bad: Fetcher = async () => ({ ok: false, status: 401, json: async () => ({ message: `bad token ${TOKEN}` }) })
-  const err = await runCheck(TOKEN, bad, s => errOut.push(s)).then(() => "", (e: Error) => e.message.split(TOKEN).join("[token]"))
+  const err = await runCheck(TOKEN, bad, s => errOut.push(s), nap).then(() => "", (e: Error) => e.message.split(TOKEN).join("[token]"))
   results.push(["401 is reported plainly, without the token", /HTTP 401 \(token not accepted\)/.test(err) && !err.includes(TOKEN)])
-  const offsite = await runCheck(TOKEN, async () => ({ ok: true, status: 200, json: async () => ({ items: [{ id: "x/../../@evil.example" }] }) }), () => {}).then(() => "ok", (e: Error) => e.message)
+  const offsite = await runCheck(TOKEN, async () => ({ ok: true, status: 200, json: async () => ({ items: [{ id: "x/../../@evil.example" }] }) }), () => {}, nap).then(() => "ok", (e: Error) => e.message)
   results.push(["a strange thread id stays on api.ownerrez.com", offsite === "ok" || /Refusing/.test(offsite)])
   for (const [name, ok] of results) console.log(`${ok ? "PASS" : "FAIL"}  ${name}`)
   const failed = results.filter(([, ok]) => !ok).length
@@ -199,7 +263,7 @@ async function main() {
   try {
     token = await readToken()
     const r = await runCheck(token, (url, init) => fetch(url, { ...init, cache: "no-store" } as any) as any, s => console.log(s))
-    console.log(`\nOK: the OAuth token can read threads (${r.threads}) and messages (${r.messages ?? "not fetched"}). Nothing was stored.`)
+    console.log(`\nOK: the OAuth token can read threads (${r.threads}) and messages (${r.messages ?? "not fetched"}). limit=100 ${r.limitOk ? "works" : r.limitOk === false ? "does NOT work" : "not tested"}. from_role values: ${r.roles?.join(", ") || "none"}. Nothing was stored.`)
   } catch (e) {
     const m = e instanceof Error ? e.message : String(e)
     console.log(`FAILED: ${token ? m.split(token).join("[token]") : m}`)

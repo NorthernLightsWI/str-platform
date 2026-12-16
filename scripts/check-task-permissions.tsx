@@ -54,7 +54,7 @@ async function database() {
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES    TO anon, authenticated, service_role;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;`)
-  const files = readdirSync(MIGS).filter(f => f.endsWith(".sql") && !/thermostat_scheduler|ownerrez_sync_schedule/.test(f)).sort()
+  const files = readdirSync(MIGS).filter(f => f.endsWith(".sql") && !/thermostat_scheduler|ownerrez_sync_schedule|guest_feedback_schedule/.test(f)).sort()
   check("db", "the new migration is in the list", true, files.includes(NEW))
   const MIG = readFileSync(join(MIGS, NEW), "utf8")
   for (const f of files) await db.exec(readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, ""))

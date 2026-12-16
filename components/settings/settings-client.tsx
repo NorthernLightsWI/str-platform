@@ -3,7 +3,7 @@
 import { useState, useTransition, useEffect } from "react"
 import {
   Eye, EyeOff, Check, X, Loader2, RefreshCw, Plus, Trash2,
-  Plug, Users, Database, Building2, Mail, Send, Wand2, BarChart2, Activity,
+  Plug, Users, Database, Building2, Mail, Send, Wand2, BarChart2, Activity, MessageSquare,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { OwnershipTab, type OwnershipTabBuilding, type OwnershipTabRow } from "./ownership-tab"
@@ -31,6 +31,8 @@ import {
 import { PropertyVisibilityTab, type PropertyVisibilityRow } from "@/components/settings/visibility-tab"
 import { GroupsTab, type PropertyGroupRow } from "@/components/settings/groups-tab"
 import { ThermostatsTab, type ThermostatTabProps } from "@/components/settings/thermostats-tab"
+import { GuestFeedbackCard, GuestFeedbackTab } from "@/components/settings/guest-feedback"
+import type { GuestFeedbackPanel } from "@/lib/guest-feedback/review"
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -87,7 +89,7 @@ export type SyncLogRow = {
   created_at     : string
 }
 
-type Tab = "integrations" | "users" | "sync" | "visibility" | "groups" | "reports" | "pricelabs" | "benchmarks" | "thermostats" | "ownership" | "rents"
+type Tab = "integrations" | "guestfeedback" | "users" | "sync" | "visibility" | "groups" | "reports" | "pricelabs" | "benchmarks" | "thermostats" | "ownership" | "rents"
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -231,7 +233,7 @@ function OwnerRezOAuthToken({ isSet }: { isSet: boolean }) {
 
 // ── Integrations tab ──────────────────────────────────────────────────────────
 
-function IntegrationsTab({ initial }: { initial: SettingsData }) {
+function IntegrationsTab({ initial, guestFeedback }: { initial: SettingsData; guestFeedback?: GuestFeedbackPanel }) {
   const [orEmail,    setOrEmail]    = useState(initial.ownerrez_email)
   const [orToken,    setOrToken]    = useState(initial.ownerrez_api_token)
   const [plKey,      setPlKey]      = useState(initial.pricelabs_api_key)
@@ -364,6 +366,9 @@ function IntegrationsTab({ initial }: { initial: SettingsData }) {
 
       {/* PriceLabs Automation */}
       <PriceLabsAutomationCard initial={initial} />
+
+      {/* Guest feedback scan (AI key, kill switch, Scan now) */}
+      {guestFeedback && <GuestFeedbackCard panel={guestFeedback} />}
     </div>
   )
 }
@@ -1801,6 +1806,7 @@ export function SettingsClient({
   thermostatProps,
   ownershipProps,
   rentsProps,
+  guestFeedback,
 }: {
   settings             : SettingsData
   users                : UserRow[]
@@ -1813,11 +1819,13 @@ export function SettingsClient({
   thermostatProps     ?: ThermostatTabProps & { initialApiKey: string }
   ownershipProps      ?: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[]; ownedUntilAvailable?: boolean }
   rentsProps          ?: { building: string | null; rows: RentTabRow[]; today: string }
+  guestFeedback       ?: GuestFeedbackPanel
 }) {
   const [tab, setTab] = useState<Tab>("integrations")
 
   const TABS: { value: Tab; label: string; icon: React.ElementType }[] = [
     { value: "integrations", label: "Integrations", icon: Plug        },
+    { value: "guestfeedback", label: `Guest feedback${guestFeedback?.proposals.some(p => p.status === "new") ? ` (${guestFeedback.proposals.filter(p => p.status === "new").length})` : ""}`, icon: MessageSquare },
     { value: "pricelabs",    label: "PriceLabs",    icon: Database    },
     { value: "benchmarks",   label: "Benchmarks",   icon: BarChart2   },
     { value: "thermostats",  label: "Thermostats",  icon: Activity    },
@@ -1855,7 +1863,8 @@ export function SettingsClient({
       </div>
 
       {/* Tab content */}
-      {tab === "integrations" && <IntegrationsTab initial={settings} />}
+      {tab === "integrations" && <IntegrationsTab initial={settings} guestFeedback={guestFeedback} />}
+      {tab === "guestfeedback" && guestFeedback && <GuestFeedbackTab panel={guestFeedback} />}
       {tab === "pricelabs"    && <PriceLabsMappingTab initialProperties={plProperties} />}
       {tab === "benchmarks"   && <BenchmarksTab initial={settings} benchmarkProperties={benchmarkProperties} />}
       {tab === "users"        && <UsersTab initialUsers={users} />}

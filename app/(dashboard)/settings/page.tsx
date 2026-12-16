@@ -36,6 +36,7 @@ import { controlModeOf, fixedTargetOf } from "@/lib/thermostat/control-mode"
 import { isAutomationEnabled } from "@/lib/app-settings"
 import { todayLocal } from "@/lib/local-date"
 import { THRESHOLD_FIELDS } from "@/lib/alerts/types"
+import { loadGuestFeedbackPanel } from "@/lib/guest-feedback/review"
 
 function parseSettingValue(raw: unknown): string {
   if (typeof raw === "string") return raw
@@ -358,6 +359,7 @@ export default async function SettingsPage() {
         benchmarkProperties={benchmarkProperties}
         thermostatProps={thermostatProps}
         rentsProps={rentsProps}
+        guestFeedback={await loadGuestFeedbackPanel(admin)}
         ownershipProps={{
           // Buildings whose listings are all hidden are left out, like the visible_* views.
           buildings: ((ownershipBuildingData as any[] | null) ?? []).filter(b => [b.whole_property_id, b.upper_property_id, b.lower_property_id].filter(Boolean)
