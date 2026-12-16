@@ -1,0 +1,210 @@
+// Run: npx tsx scripts/check-ownerrez-messages.ts            (live, read-only)
+//      npx tsx scripts/check-ownerrez-messages.ts --self-test (offline, fake data, no network)
+//
+// Read-only test that the OwnerRez OAuth token (read-only app) can read guest threads and messages.
+//   1. GET /v2/threads              -> number of threads returned and their date range
+//   2. GET /v2/messages?threadId=X  -> number of messages in ONE thread (the first one returned)
+//   3. the field names of both responses (names and value types only) and whether new messages can be told apart
+//      from old ones by a timestamp or an increasing id, for planning the next step
+//
+// Safety:
+//   - The token is read from app_settings.ownerrez_oauth_token (admin-only, set in Settings > Integrations > OwnerRez)
+//     with the service key from .env.local. It is never printed or logged; errors are scrubbed of it.
+//   - GET only, to https://api.ownerrez.com only. First page only (no paging), two requests in total.
+//   - Prints no names, emails, phone numbers, message text, thread or message ids. Only counts, dates, field names.
+//   - Stores nothing: no database writes, no files.
+
+import { readFileSync } from "fs"
+import { join } from "path"
+
+const ORIGIN = "https://api.ownerrez.com"
+const SETTING = "ownerrez_oauth_token"
+const DATE_FIELD = /(date|utc|time|_at$|^at$|created|updated|sent|received)/i
+const ID_FIELD = /^id$/i
+
+export type Fetcher = (url: string, init: { method: "GET"; headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; json(): Promise<any> }>
+
+// ── Shape only: field names and value types, never values ──────────────────
+type Shape = Map<string, Set<string>>
+function typeOf(v: unknown): string {
+  if (v === null) return "null"
+  if (Array.isArray(v)) return "array"
+  if (typeof v === "string") return !Number.isNaN(Date.parse(v)) && /^\d{4}-\d{2}-\d{2}/.test(v) ? "date-string" : "string"
+  return typeof v
+}
+export function collectShape(items: unknown[], shape: Shape = new Map(), prefix = "", depth = 0): Shape {
+  for (const it of items) {
+    if (!it || typeof it !== "object" || Array.isArray(it)) continue
+    for (const [k, v] of Object.entries(it as Record<string, unknown>)) {
+      const name = prefix + k
+      if (!shape.has(name)) shape.set(name, new Set())
+      shape.get(name)!.add(typeOf(v))
+      if (depth < 2 && v && typeof v === "object") {
+        const inner = Array.isArray(v) ? v : [v]
+        collectShape(inner, shape, `${name}${Array.isArray(v) ? "[]" : ""}.`, depth + 1)
+      }
+    }
+  }
+  return shape
+}
+const showShape = (s: Shape) => [...s.entries()].map(([k, t]) => `    ${k}: ${[...t].sort().join(" | ")}`).join("\n")
+
+// ── Dates: the range per top-level date field ───────────────────────────────
+function dateRanges(items: any[]): { field: string; n: number; min: string; max: string }[] {
+  const fields = new Set<string>()
+  for (const it of items) for (const [k, v] of Object.entries(it ?? {})) if (DATE_FIELD.test(k) && typeOf(v) === "date-string") fields.add(k)
+  return [...fields].sort().map(field => {
+    const ds = items.map(it => it?.[field]).filter(v => typeof v === "string" && !Number.isNaN(Date.parse(v))).sort((a, b) => Date.parse(a) - Date.parse(b))
+    return { field, n: ds.length, min: ds[0], max: ds[ds.length - 1] }
+  })
+}
+
+// ── New vs old: is there a timestamp, and do ids increase with it? ──────────
+function newVsOld(items: any[]): string[] {
+  const out: string[] = []
+  const dateFields = dateRanges(items).map(d => d.field)
+  out.push(dateFields.length ? `timestamp fields: ${dateFields.join(", ")}` : "no timestamp field found")
+  const idKey = items.length ? Object.keys(items[0] ?? {}).find(k => ID_FIELD.test(k)) : undefined
+  if (!idKey) { out.push("no id field found"); return out }
+  const ids = items.map(it => it?.[idKey])
+  const numeric = ids.every(v => typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v)))
+  out.push(`id field "${idKey}": ${numeric ? "numeric" : "not numeric"}`)
+  if (numeric && dateFields.length && items.length > 1) {
+    const f = dateFields.find(d => /creat|sent|date/i.test(d)) ?? dateFields[0]
+    const byTime = items.filter(it => typeof it?.[f] === "string").sort((a, b) => Date.parse(a[f]) - Date.parse(b[f]))
+    let rising = true
+    for (let i = 1; i < byTime.length; i++) if (Number(byTime[i][idKey]) < Number(byTime[i - 1][idKey])) rising = false
+    out.push(`ids ${rising ? "increase" : "do NOT always increase"} with "${f}" (${byTime.length} items compared)`)
+  }
+  const order = (() => {
+    const f = dateFields[0]
+    if (!f || items.length < 2) return null
+    const t = items.map(it => Date.parse(it?.[f])).filter(n => !Number.isNaN(n))
+    const asc = t.every((x, i) => i === 0 || x >= t[i - 1]), desc = t.every((x, i) => i === 0 || x <= t[i - 1])
+    return asc ? "oldest first" : desc ? "newest first" : "not sorted"
+  })()
+  if (order) out.push(`returned ${order} by "${dateFields[0]}"`)
+  return out
+}
+
+// The list in a response: OwnerRez lists use { items: [...] }; accept a bare array too.
+function itemsOf(body: any): any[] {
+  if (Array.isArray(body)) return body
+  if (Array.isArray(body?.items)) return body.items
+  return []
+}
+const topShape = (body: any) => (body && typeof body === "object" && !Array.isArray(body))
+  ? Object.entries(body).map(([k, v]) => `${k}: ${typeOf(v)}`).join(", ") : Array.isArray(body) ? "(a bare array)" : typeOf(body)
+
+/** The check itself. log receives every printed line, so the self-test can inspect them. */
+export async function runCheck(token: string, fetcher: Fetcher, log: (s: string) => void): Promise<{ threads: number; messages: number | null }> {
+  const scrub = (s: string) => (token ? s.split(token).join("[token]") : s)
+  const say = (s: string) => log(scrub(s))
+  const get = async (path: string) => {
+    const url = new URL(path, ORIGIN)
+    if (url.origin !== ORIGIN) throw new Error(`Refusing to send the token to ${url.origin}`)
+    const res = await fetcher(url.toString(), { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "str-platform-messages-check" } })
+    if (!res.ok) {
+      let detail = ""
+      try { const b = await res.json(); detail = typeof b?.messages === "object" ? "" : String(b?.message ?? b?.error ?? "").slice(0, 200) } catch { /* no body */ }
+      throw new Error(`GET ${url.pathname} returned HTTP ${res.status}${res.status === 401 ? " (token not accepted)" : res.status === 403 ? " (token lacks permission for this)" : res.status === 429 ? " (rate limited, try later)" : ""}${detail ? `: ${detail}` : ""}`)
+    }
+    return res.json()
+  }
+
+  say("1. GET /v2/threads (first page only)")
+  const tBody = await get("/v2/threads")
+  const threads = itemsOf(tBody)
+  say(`   threads returned: ${threads.length}${typeof tBody?.count === "number" ? ` (response says ${tBody.count} in total)` : ""}${tBody?.next_page_url ? "; more pages exist (not fetched)" : ""}`)
+  for (const d of dateRanges(threads)) say(`   ${d.field}: ${d.min.slice(0, 10)} to ${d.max.slice(0, 10)} (${d.n} threads have it)`)
+  say(`   response top level: ${topShape(tBody)}`)
+  say(`   thread fields:\n${showShape(collectShape(threads))}`)
+  for (const l of newVsOld(threads)) say(`   threads, new vs old: ${l}`)
+
+  if (!threads.length) { say("2. no thread to read messages from"); return { threads: 0, messages: null } }
+  const id = threads[0]?.id
+  if (id == null) { say("2. the first thread has no id field; messages not fetched"); return { threads: threads.length, messages: null } }
+  say("2. GET /v2/messages?threadId=<the first thread> (first page only)")
+  const mBody = await get(`/v2/messages?threadId=${encodeURIComponent(String(id))}`)
+  const messages = itemsOf(mBody)
+  say(`   messages returned: ${messages.length}${typeof mBody?.count === "number" ? ` (response says ${mBody.count} in total)` : ""}${mBody?.next_page_url ? "; more pages exist (not fetched)" : ""}`)
+  say(`   response top level: ${topShape(mBody)}`)
+  say(`   message fields:\n${showShape(collectShape(messages))}`)
+  for (const l of newVsOld(messages)) say(`   messages, new vs old: ${l}`)
+  return { threads: threads.length, messages: messages.length }
+}
+
+// ── Token from the database (service key from .env.local) ───────────────────
+async function readToken(): Promise<string> {
+  const env: Record<string, string> = {}
+  for (const l of readFileSync(join(__dirname, "..", ".env.local"), "utf8").split(/\r?\n/)) {
+    const m = /^([A-Z0-9_]+)=(.*)$/.exec(l); if (m) env[m[1]] = m[2].replace(/^"|"$/g, "")
+  }
+  const url = env.NEXT_PUBLIC_SUPABASE_URL, key = env.SUPABASE_SERVICE_ROLE_KEY
+  if (!url || !key) throw new Error(".env.local needs NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY")
+  const res = await fetch(`${url}/rest/v1/app_settings?select=value&key=eq.${SETTING}`, { method: "GET", headers: { apikey: key, Authorization: `Bearer ${key}` } })
+  if (!res.ok) throw new Error(`could not read app_settings (HTTP ${res.status})`)
+  const rows = await res.json() as { value: unknown }[]
+  let v: unknown = rows[0]?.value
+  if (typeof v === "string") { try { const p = JSON.parse(v); if (typeof p === "string") v = p } catch { /* plain string */ } }
+  const token = typeof v === "string" ? v.trim() : ""
+  if (!token) throw new Error(`${SETTING} is not set. Paste it in Settings > Integrations > OwnerRez > "OAuth access token" and Save.`)
+  return token
+}
+
+// ── Offline self-test: fake guest data must never reach the output ──────────
+async function selfTest() {
+  const TOKEN = "oauth_SECRET_should_never_print"
+  const PII = ["Jane Guestperson", "jane@example.com", "+1 920 555 0100", "Hi, what is the door code?", "Late checkout please", "777001", "888001"]
+  const thread = (id: number, created: string, updated: string) => ({ id, guest: { name: "Jane Guestperson", email: "jane@example.com", phone: "+1 920 555 0100" }, subject: "Late checkout please", created_utc: created, updated_utc: updated, booking_id: 12345 })
+  const msg = (id: number, sent: string) => ({ id, thread_id: 777001, body: "Hi, what is the door code?", from: "jane@example.com", sent_utc: sent, is_from_guest: true })
+  const calls: { url: string; method: string; auth: string }[] = []
+  const fake: Fetcher = async (url, init) => {
+    calls.push({ url, method: init.method, auth: init.headers.Authorization })
+    const u = new URL(url)
+    const body = u.pathname === "/v2/threads"
+      ? { count: 3, items: [thread(777001, "2026-12-10T10:00:00Z", "2026-12-15T09:00:00Z"), thread(777002, "2026-11-01T10:00:00Z", "2026-11-02T10:00:00Z"), thread(777003, "2025-06-01T10:00:00Z", "2025-06-01T12:00:00Z")], next_page_url: null }
+      : { count: 2, items: [msg(888001, "2026-12-10T10:00:00Z"), msg(888002, "2026-12-15T09:00:00Z")] }
+    return { ok: true, status: 200, json: async () => body }
+  }
+  const out: string[] = []
+  const r = await runCheck(TOKEN, fake, s => out.push(s))
+  const text = out.join("\n")
+  const results: [string, boolean][] = [
+    ["3 threads and 2 messages counted", r.threads === 3 && r.messages === 2],
+    ["two GET requests, both to api.ownerrez.com, with a Bearer token", calls.length === 2 && calls.every(c => c.method === "GET" && c.url.startsWith(ORIGIN + "/v2/") && c.auth === `Bearer ${TOKEN}`)],
+    ["messages asked for the first thread", calls[1]?.url === `${ORIGIN}/v2/messages?threadId=777001`],
+    ["date range reported", /created_utc: 2025-06-01 to 2026-12-10/.test(text)],
+    ["field names reported (nested too)", /guest\.email: string/.test(text) && /body: string/.test(text) && /sent_utc: date-string/.test(text)],
+    ["new vs old: ids increase with the timestamp", /messages, new vs old: ids increase with "sent_utc"/.test(text)],
+    ["the token never appears", !text.includes(TOKEN)],
+    ["no names, emails, phones, text or ids appear", PII.every(p => !text.includes(p))],
+  ]
+  // An HTTP error mentioning the token is scrubbed
+  const errOut: string[] = []
+  const bad: Fetcher = async () => ({ ok: false, status: 401, json: async () => ({ message: `bad token ${TOKEN}` }) })
+  const err = await runCheck(TOKEN, bad, s => errOut.push(s)).then(() => "", (e: Error) => e.message.split(TOKEN).join("[token]"))
+  results.push(["401 is reported plainly, without the token", /HTTP 401 \(token not accepted\)/.test(err) && !err.includes(TOKEN)])
+  const offsite = await runCheck(TOKEN, async () => ({ ok: true, status: 200, json: async () => ({ items: [{ id: "x/../../@evil.example" }] }) }), () => {}).then(() => "ok", (e: Error) => e.message)
+  results.push(["a strange thread id stays on api.ownerrez.com", offsite === "ok" || /Refusing/.test(offsite)])
+  for (const [name, ok] of results) console.log(`${ok ? "PASS" : "FAIL"}  ${name}`)
+  const failed = results.filter(([, ok]) => !ok).length
+  console.log(`\ncheck-ownerrez-messages self-test: ${results.length} checks, ${results.length - failed} passed, ${failed} failed`)
+  process.exit(failed ? 1 : 0)
+}
+
+async function main() {
+  if (process.argv.includes("--self-test")) return selfTest()
+  let token = ""
+  try {
+    token = await readToken()
+    const r = await runCheck(token, (url, init) => fetch(url, { ...init, cache: "no-store" } as any) as any, s => console.log(s))
+    console.log(`\nOK: the OAuth token can read threads (${r.threads}) and messages (${r.messages ?? "not fetched"}). Nothing was stored.`)
+  } catch (e) {
+    const m = e instanceof Error ? e.message : String(e)
+    console.log(`FAILED: ${token ? m.split(token).join("[token]") : m}`)
+    process.exit(1)
+  }
+}
+
+if (require.main === module) main()

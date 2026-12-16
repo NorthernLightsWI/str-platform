@@ -37,6 +37,7 @@ import { ThermostatsTab, type ThermostatTabProps } from "@/components/settings/t
 export type SettingsData = {
   ownerrez_email          : string
   ownerrez_api_token      : string
+  ownerrez_oauth_token_set?: boolean   // the OAuth token itself never reaches the browser
   pricelabs_api_key       : string
   pricelabs_writes_enabled: string
   pricelabs_max_change_pct: string
@@ -194,6 +195,40 @@ function Card({ title, children }: { title: string; children: React.ReactNode })
   )
 }
 
+// OwnerRez OAuth access token (read-only app), stored as app_settings.ownerrez_oauth_token (admin-only: the name
+// contains "token"). Write-only here: the saved token is never sent back to the browser, only whether one is set.
+// Not used by the sync; scripts/check-ownerrez-messages.ts reads it for the guest-messages test.
+function OwnerRezOAuthToken({ isSet }: { isSet: boolean }) {
+  const [value, setValue] = useState("")
+  const [set, setSet] = useState(isSet)
+  const [saving, startSave] = useTransition()
+  const [result, setResult] = useState<{ ok?: boolean; error?: string; message?: string } | null>(null)
+  return (
+    <div className="border-t border-border pt-4 space-y-2" data-testid="ownerrez-oauth-token">
+      <Field label="OAuth access token (read-only app, for guest messages)">
+        <SecretInput value={value} onChange={setValue} placeholder={set ? "Saved. Paste a new token to replace it" : "Not set"} />
+      </Field>
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          onClick={() => startSave(async () => {
+            setResult(null)
+            if (!value.trim()) { setResult({ error: "Paste a token first" }); return }
+            const r = await saveSettings({ ownerrez_oauth_token: value.trim() })
+            if (r.error) setResult(r); else { setValue(""); setSet(true); setResult({ ok: true, message: "Saved" }) }
+          })}
+          disabled={saving}
+          className="flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/80 transition-colors disabled:opacity-50"
+        >
+          {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+          Save OAuth token
+        </button>
+        <span className="text-xs text-muted-foreground">{set ? "A token is saved." : "No token saved."} Separate from the API token above; the sync does not use it.</span>
+        <ActionMsg result={result} />
+      </div>
+    </div>
+  )
+}
+
 // ── Integrations tab ──────────────────────────────────────────────────────────
 
 function IntegrationsTab({ initial }: { initial: SettingsData }) {
@@ -271,6 +306,8 @@ function IntegrationsTab({ initial }: { initial: SettingsData }) {
           </button>
           <ActionMsg result={orResult} />
         </div>
+
+        <OwnerRezOAuthToken isSet={!!initial.ownerrez_oauth_token_set} />
 
         <div className="border-t border-border pt-4 flex flex-wrap items-center gap-3">
           <button

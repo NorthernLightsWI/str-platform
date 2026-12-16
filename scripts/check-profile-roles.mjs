@@ -33,7 +33,7 @@ const ADMIN = "00000000-0000-0000-0000-000000000001"
 const CLEAN = "00000000-0000-0000-0000-000000000002"
 const OTHER = "00000000-0000-0000-0000-000000000003"
 const MAINT = "00000000-0000-0000-0000-000000000004"
-const SECRETS = ["seam_api_key", "pricelabs_api_key", "resend_api_key", "ownerrez_api_token", "seam_webhook_secret", "sync_secret"]
+const SECRETS = ["seam_api_key", "pricelabs_api_key", "resend_api_key", "ownerrez_api_token", "ownerrez_oauth_token", "seam_webhook_secret", "sync_secret"]
 
 async function database({ withGuard }) {
   const db = new PGlite()

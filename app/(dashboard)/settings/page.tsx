@@ -90,6 +90,8 @@ export default async function SettingsPage() {
   const settings: SettingsData = {
     ownerrez_email          : rawSettings.ownerrez_email           ?? "",
     ownerrez_api_token      : rawSettings.ownerrez_api_token       ?? "",
+    // OAuth token (read-only app, guest messages test): never sent to the browser, only whether it is set.
+    ownerrez_oauth_token_set: !!rawSettings.ownerrez_oauth_token,
     pricelabs_api_key       : rawSettings.pricelabs_api_key        ?? "",
     pricelabs_writes_enabled: rawSettings.pricelabs_writes_enabled ?? "false",
     pricelabs_max_change_pct: rawSettings.pricelabs_max_change_pct ?? "10",
