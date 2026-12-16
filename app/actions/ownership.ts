@@ -60,6 +60,29 @@ export async function saveOwnershipCosts(input: OwnershipInput): Promise<{ ok?: 
   }
 }
 
+/** The building's sale date ("Owned until"): ownership costs on Compare stop after it. "" or null clears it. */
+export async function saveOwnedUntil(building: string, date: string | null): Promise<{ ok?: true; error?: string }> {
+  try {
+    await requireAdmin()
+    const d = date?.trim() ? date.trim() : null
+    if (d && (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(d + "T00:00:00Z")) || new Date(d + "T00:00:00Z").toISOString().slice(0, 10) !== d))
+      return { error: "Owned until must be a date (YYYY-MM-DD) or empty" }
+    if (d && (d < "2000-01-01" || d > "2100-12-31")) return { error: "Owned until must be between 2000 and 2100" }
+    const admin = createAdminClient() as any
+    const { data: b } = await admin.from("expense_buildings").select("building").eq("building", building).maybeSingle()
+    if (!b) return { error: `Unknown building ${building}` }
+    const { error } = await admin.from("expense_buildings").update({ owned_until: d, updated_at: new Date().toISOString() }).eq("building", building)
+    if (error) {
+      if (/owned_until/.test(error.message)) return { error: "Needs database migration 20261215000002_ownership_owned_until.sql, which is not applied yet" }
+      return { error: error.message }
+    }
+    revalidatePath("/settings"); revalidatePath("/compare")
+    return { ok: true }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
 /** The short-term share of a single building (e.g. Morrison 25%): used for its shared utilities, snow and lawn
  *  and for its ownership costs on the Compare page. */
 export async function saveShortTermShare(building: string, pct: string | number): Promise<{ ok?: true; error?: string }> {

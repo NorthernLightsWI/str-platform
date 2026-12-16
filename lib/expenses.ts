@@ -133,13 +133,22 @@ export type ExpenseBuildingInfo = ExpenseBuilding & {
   whole_property_id : string | null
   upper_property_id : string | null
   lower_property_id : string | null
+  owned_until?      : string | null   // sale date, only with withOwnedUntil
 }
 export type ExpenseDataRow = SummaryInputRow & { building: string; expense_date: string; source_year: number | null }
 
 export async function loadExpenseData(
   supabase: any,
-  filter: { building?: string; from?: string; to?: string } = {},
+  filter: { building?: string; from?: string; to?: string; withOwnedUntil?: boolean } = {},
 ): Promise<{ buildings: ExpenseBuildingInfo[]; rows: ExpenseDataRow[] }> {
+  // Sale dates (owned_until), when asked for: read on their own so that before the migration adds the column (or on
+  // any error) every building counts as owned the whole time and nothing else changes.
+  const ownedUntil = new Map<string, string>()
+  if (filter.withOwnedUntil) {
+    const { data, error } = await supabase.from("expense_buildings").select("building, owned_until")
+    if (error) console.error("[expenses] could not read owned-until dates, none applied:", error.message)
+    for (const b of (data ?? []) as any[]) if (b.owned_until) ownedUntil.set(b.building, String(b.owned_until).slice(0, 10))
+  }
   let bq = supabase.from("expense_buildings")
     .select("building, kind, upper_split_pct, short_term_share_pct, shared_categories, whole_property_id, upper_property_id, lower_property_id")
   if (filter.building) bq = bq.eq("building", filter.building)
@@ -162,6 +171,7 @@ export async function loadExpenseData(
       ...b,
       upper_split_pct      : b.upper_split_pct == null ? null : Number(b.upper_split_pct),
       short_term_share_pct : Number(b.short_term_share_pct ?? 100),
+      ...(filter.withOwnedUntil ? { owned_until: ownedUntil.get(b.building) ?? null } : {}),
     })),
     rows,
   }

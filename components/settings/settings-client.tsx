@@ -1774,7 +1774,7 @@ export function SettingsClient({
   plProperties        ?: PriceLabsPropertyRow[]
   benchmarkProperties ?: BenchmarkPropertyRow[]
   thermostatProps     ?: ThermostatTabProps & { initialApiKey: string }
-  ownershipProps      ?: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[] }
+  ownershipProps      ?: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[]; ownedUntilAvailable?: boolean }
   rentsProps          ?: { building: string | null; rows: RentTabRow[]; today: string }
 }) {
   const [tab, setTab] = useState<Tab>("integrations")

@@ -19,12 +19,15 @@ import { createRequire } from "module"
 import { tmpdir } from "os"
 import { join } from "path"
 import { pathToFileURL } from "url"
-import { ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, unitOwnershipShare, type OwnershipCostRow } from "../lib/ownership"
+import { ownedUntilOf, ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, unitOwnershipShare, type OwnershipCostRow } from "../lib/ownership"
 import { buildUnits, comparePeriods, unitMetrics } from "../lib/compare"
 
 const ROOT = join(__dirname, "..")
 const MIGS = join(ROOT, "supabase/migrations")
 const NEW  = "20261208000002_ownership_costs.sql"
+const OWNED = "20261215000002_ownership_owned_until.sql"
+// The statement the owner runs by hand for Polonia (checked against the migrated schema below)
+const POLONIA_SQL = "UPDATE expense_buildings SET owned_until = '2026-11-30', updated_at = now() WHERE building = '312 Polonia';"
 const JSDOM_VERSION = "25.0.1"
 const PGLITE = "0.3.14"
 
@@ -79,6 +82,86 @@ function math() {
   const port = portfolioOwnership([zero, noMort, esc])
   check("portfolio", "one unit missing: incomplete, sum of the others kept separately", "false 1 20305.12", `${port.complete} ${port.missingUnits} ${port.total}`)
   check("portfolio", "all entered: complete", "true 20305.12", (p => `${p.complete} ${p.total}`)(portfolioOwnership([zero, esc])))
+}
+
+// ── 8. Owned until (sale date) ──────────────────────────────────────────────
+function ownedUntil() {
+  // Polonia-like: single building at 25%, mortgage 800/month, insurance 741.42 and tax 1651.31 a year
+  const POL = { building: "312 Polonia", kind: "single" as const, upper_split_pct: null, short_term_share_pct: 25 }
+  const SOLD = { ...POL, owned_until: "2026-11-30" }
+  const r26 = row("312 Polonia", 2026, 800, 741.42, 1651.31)
+  const r25 = row("312 Polonia", 2025, 800, 741.42, 1651.31)
+  const YTD = { start: "2026-01-01", end: "2026-12-15" }
+  const parts = (o: ReturnType<typeof ownershipForUnit>) => `${o.mortgage} ${o.insurance} ${o.tax} ${o.total}`
+
+  // Empty date: identical to before (no field, null, "", and an invalid value)
+  const base = ownershipForUnit(r26, POL, "whole", YTD)
+  for (const [name, b] of [["null", { ...POL, owned_until: null }], ["empty string", { ...POL, owned_until: "" }], ["not a date", { ...POL, owned_until: "soon" }]] as const)
+    check("owned until", `${name}: same as no date`, parts(base), parts(ownershipForUnit(r26, b as any, "whole", YTD)))
+  check("owned until", "no date: YTD Dec 15 = 11 + 15/31 months, 349/365 days", `${r2(800 * (11 + 15 / 31) * 0.25)} ${r2(741.42 * 349 / 365 * 0.25)} ${r2(1651.31 * 349 / 365 * 0.25)}`, `${base.mortgage} ${base.insurance} ${base.tax}`)
+  check("owned until", "no date: not cut, not after sale", "null false", `${base.cutAt} ${base.afterSale}`)
+
+  // Sold Nov 30: YTD to Dec 15 counts 11 months of mortgage and 334/365 days of insurance and tax
+  const ytd = ownershipForUnit(r26, SOLD, "whole", YTD)
+  check("owned until", "sold Nov 30, YTD Dec 15: mortgage 11 months", r2(800 * 11 * 0.25), ytd.mortgage)
+  check("owned until", "sold Nov 30, YTD Dec 15: insurance and tax 334/365 days", `${r2(741.42 * 334 / 365 * 0.25)} ${r2(1651.31 * 334 / 365 * 0.25)}`, `${ytd.insurance} ${ytd.tax}`)
+  check("owned until", "cut at the sale date", "2026-11-30 false", `${ytd.cutAt} ${ytd.afterSale}`)
+  // Full year 2026: the same as YTD (nothing after Nov 30)
+  check("owned until", "full year 2026 = through Nov 30", parts(ytd), parts(ownershipForUnit(r26, SOLD, "whole", { start: "2026-01-01", end: "2026-12-31" })))
+  // A mid-month sale: the last month by its share of days
+  const mid = ownershipForUnit(r26, { ...POL, owned_until: "2026-06-10" }, "whole", { start: "2026-01-01", end: "2026-12-31" })
+  check("owned until", "sold Jun 10: 5 + 10/30 months, 161/365 days", `${r2(800 * (5 + 10 / 30) * 0.25)} ${r2(741.42 * 161 / 365 * 0.25)} ${r2(1651.31 * 161 / 365 * 0.25)}`, `${mid.mortgage} ${mid.insurance} ${mid.tax}`)
+  // Periods before the date: unchanged
+  check("owned until", "2025 (before the sale): unchanged", parts(ownershipForUnit(r25, POL, "whole", { start: "2025-01-01", end: "2025-12-31" })), parts(ownershipForUnit(r25, SOLD, "whole", { start: "2025-01-01", end: "2025-12-31" })))
+  check("owned until", "Nov 2026 (ends on the sale date): unchanged, not cut", `${parts(ownershipForUnit(r26, POL, "whole", { start: "2026-11-01", end: "2026-11-30" }))} null`,
+    (o => `${parts(o)} ${o.cutAt}`)(ownershipForUnit(r26, SOLD, "whole", { start: "2026-11-01", end: "2026-11-30" })))
+  // Periods after the date: $0, not "not entered", even when nothing is entered for that year
+  const dec = ownershipForUnit(r26, SOLD, "whole", { start: "2026-12-01", end: "2026-12-15" })
+  check("owned until", "Dec 2026 (after the sale): $0, nothing missing", "0 0 0 0  true", `${parts(dec)} ${dec.missing.join()} ${dec.afterSale}`)
+  const y27 = ownershipForUnit(undefined, SOLD, "whole", { start: "2027-01-01", end: "2027-12-31" })
+  check("owned until", "2027, no row entered: $0, not 'not entered'", "0 ", `${y27.total} ${y27.missing.join()}`)
+  check("owned until", "profit after ownership after the sale = operating profit", 1234.5, profitAfterOwnership(1234.5, dec.total))
+  // A period overlapping the date still needs its values: missing parts stay missing
+  const gap = ownershipForUnit(row("312 Polonia", 2026, null, 741.42, 1651.31), SOLD, "whole", YTD)
+  check("owned until", "overlapping period with no mortgage entered: still 'not entered'", "null mortgage", `${gap.total} ${gap.missing.join()}`)
+  // Escrow and duplex split still apply to the cut period
+  const dup = { building: "841 Lawrence", kind: "duplex" as const, upper_split_pct: 50, owned_until: "2026-03-31" }
+  const dupUp = ownershipForUnit(row("841 Lawrence", 2026, 2000, 1200, 2400), dup, "upper", YTD)
+  check("owned until", "duplex Upper sold Mar 31: 3 months, 90/365 days, half", `${r2(2000 * 3 * 0.5)} ${r2(1200 * 90 / 365 * 0.5)} ${r2(2400 * 90 / 365 * 0.5)}`, `${dupUp.mortgage} ${dupUp.insurance} ${dupUp.tax}`)
+  const esc = ownershipForUnit(row("312 Polonia", 2026, 1000, null, null, true), SOLD, "whole", YTD)
+  check("owned until", "escrow, sold Nov 30: 11 months of mortgage only", `${r2(1000 * 11 * 0.25)} 0 0`, `${esc.mortgage} ${esc.insurance} ${esc.tax}`)
+  // Portfolio: a sold unit adds only its owned part; after the sale it is complete at $0
+  const p = portfolioOwnership([ytd, base])
+  check("owned until", "portfolio adds the cut total", r2(ytd.total! + base.total!), p.total)
+  check("owned until", "portfolio after the sale stays complete", "true 0", (o => `${o.complete} ${o.total}`)(portfolioOwnership([dec])))
+  check("owned until", "ownedUntilOf: a timestamp is cut to the date; garbage is null", "2026-11-30 null null", `${ownedUntilOf({ owned_until: "2026-11-30T00:00:00" })} ${ownedUntilOf({ owned_until: "2026-13-45" })} ${ownedUntilOf(undefined)}`)
+}
+
+// The Compare page's loader before and after the migration (a fake client: the column missing = an error)
+async function loaderBeforeMigration() {
+  const { loadExpenseData } = await import("../lib/expenses")
+  const fake = (hasColumn: boolean) => ({
+    from: (table: string) => {
+      let cols = ""
+      const q: any = {
+        select: (c: string) => { cols = c; return q }, eq: () => q, gte: () => q, lte: () => q, order: () => q, range: () => q,
+        then: (res: any, rej: any) => Promise.resolve(
+          table === "expense_buildings" && cols.includes("owned_until")
+            ? (hasColumn ? { data: [{ building: "312 Polonia", owned_until: "2026-11-30" }], error: null } : { data: null, error: { message: 'column expense_buildings.owned_until does not exist' } })
+            : table === "expense_buildings" ? { data: [{ building: "312 Polonia", kind: "single", short_term_share_pct: "100" }, { building: "841 Lawrence", kind: "duplex", upper_split_pct: "50", short_term_share_pct: null }], error: null }
+            : { data: [], error: null }).then(res, rej),
+      }
+      return q
+    },
+  })
+  const err = console.error; console.error = () => {}
+  const before = await loadExpenseData(fake(false), { withOwnedUntil: true }).then(r => r.buildings.map(b => `${b.building}=${b.owned_until}`).join(" "), (e: Error) => `threw ${e.message}`)
+  console.error = err
+  check("owned until", "loader before the migration: works, no dates (owned all year)", "312 Polonia=null 841 Lawrence=null", before)
+  const after = await loadExpenseData(fake(true), { withOwnedUntil: true }).then(r => r.buildings.map(b => `${b.building}=${b.owned_until}`).join(" "))
+  check("owned until", "loader after the migration: Polonia's date, Lawrence empty", "312 Polonia=2026-11-30 841 Lawrence=null", after)
+  const plain = await loadExpenseData(fake(true)).then(r => r.buildings.some(b => "owned_until" in b))
+  check("owned until", "other callers (no withOwnedUntil): unchanged, no extra read", false, plain)
 }
 
 // ── 4. No double counting ───────────────────────────────────────────────────
@@ -141,6 +224,28 @@ async function migration() {
     await db.exec("RESET ROLE")
     check("db", `${role} (not admin): cannot read or write`, true, (r === "denied" || r === "rows 0") && w === "refused")
   }
+
+  // The owned-until migration: every later migration up to it, then it twice
+  check("owned until db", "the owned-until migration is in the list", true, files.includes(OWNED))
+  for (const f of files.filter(f => f > NEW && f < OWNED)) await db.exec(readFileSync(join(MIGS, f), "utf8").replace(/CREATE EXTENSION[^;]*;/gi, ""))
+  const before = await q("SELECT * FROM expense_buildings ORDER BY building")
+  const OWN_SQL = readFileSync(join(MIGS, OWNED), "utf8")
+  await db.exec(OWN_SQL)
+  const col = await q("SELECT data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'expense_buildings' AND column_name = 'owned_until'")
+  check("owned until db", "column: date, nullable, no default", "date YES null", col.map(c => `${c.data_type} ${c.is_nullable} ${c.column_default}`)[0])
+  const after = await q("SELECT * FROM expense_buildings ORDER BY building")
+  check("owned until db", "every building empty; no other column or row changed", true,
+    after.length === before.length && after.every((a, i) => a.owned_until == null && JSON.stringify({ ...a, owned_until: undefined }) === JSON.stringify({ ...before[i], owned_until: undefined })))
+  await db.exec("UPDATE expense_buildings SET owned_until = '2026-11-30' WHERE building = '312 Polonia'")
+  const twice = await db.exec(OWN_SQL).then(() => "ok", (e: Error) => e.message)
+  check("owned until db", "applies twice; a saved date is kept", "ok 2026-11-30 1", `${twice} ${(await q("SELECT owned_until::text d FROM expense_buildings WHERE building = '312 Polonia'"))[0].d} ${(await q("SELECT count(*)::int n FROM information_schema.columns WHERE table_name = 'expense_buildings' AND column_name = 'owned_until'"))[0].n}`)
+  check("owned until db", "the one-line Polonia statement is valid and updates one row", "1", String((await db.query(POLONIA_SQL) as any).affectedRows))
+  for (const role of ["anon", "authenticated"]) {
+    await db.exec(`SET ROLE ${role}`)
+    const w = await db.query("UPDATE expense_buildings SET owned_until = '2020-01-01'").then((x: any) => `updated ${x.affectedRows}`, () => "refused")
+    await db.exec("RESET ROLE")
+    check("owned until db", `${role} (not admin): cannot set a date`, true, w === "refused" || w === "updated 0")
+  }
   await db.close()
 }
 
@@ -158,7 +263,7 @@ async function pages() {
   // The Settings tab imports server actions; nothing is saved here.
   const req = createRequire(join(ROOT, "package.json"))
   const act = req.resolve(join(ROOT, "app/actions/ownership.ts"))
-  req.cache[act] = { id: act, filename: act, loaded: true, exports: { saveOwnershipCosts: async () => ({ ok: true }), saveShortTermShare: async () => ({ ok: true }) } } as any
+  req.cache[act] = { id: act, filename: act, loaded: true, exports: { saveOwnershipCosts: async () => ({ ok: true }), saveShortTermShare: async () => ({ ok: true }), saveOwnedUntil: async () => ({ ok: true }) } } as any
   const warn = console.warn; console.warn = () => {}
   const React = await import("react")
   const { createRoot } = await import("react-dom/client")
@@ -231,12 +336,33 @@ async function pages() {
   check("settings", "a year with nothing: all three missing", "Missing: mortgage, insurance, property tax", text($('[data-building="841 Lawrence"] tr[data-year="2022"] [data-testid=own-missing]')))
   check("settings", "missing count (2 buildings x 5 years, all missing a mortgage)", "10 building-years still have missing values.", text($("[data-testid=own-missing-count]")))
   check("settings", "share setting for the single building only", "1 25", `${document.querySelectorAll("[data-testid=share-setting]").length} ${( $("[data-testid=share-setting] input") as HTMLInputElement)?.value}`)
+  check("settings", "an 'Owned until (sale date)' date box per building, empty by default", "2 date | Owned until (sale date)",   // two empty values joined by "|"
+    `${document.querySelectorAll("[data-testid=owned-until]").length} ${($("[data-testid=owned-until]") as HTMLInputElement)?.type} ${[...document.querySelectorAll("[data-testid=owned-until]")].map(i => (i as HTMLInputElement).value).join("|")} ${text($("[data-testid=owned-until-setting] label"))}`)
+
+  await mount(React.createElement(OwnershipTab as any, {
+    buildings: [{ building: "312 Polonia", kind: "single", short_term_share_pct: 100, upper_split_pct: null, owned_until: "2026-11-30" }], rows: [], ownedUntilAvailable: false,
+  }))
+  check("settings", "a saved date is shown", "2026-11-30", ($("[data-testid=owned-until]") as HTMLInputElement)?.value)
+  check("settings", "before the migration: says it is needed", true, /Needs database migration 20261215000002/.test(text($("[data-testid=owned-until-setting]"))))
+
+  // Compare with Polonia sold on Jun 30, 2025: 2025 counts Jan 1 - Jun 30 only (6 months, 181/365 days, at 25%)
+  const SOLD_B = BUILDINGS.map(b => b.building === "312 Polonia" ? { ...b, owned_until: "2025-06-30" } : b)
+  await mount(React.createElement(CompareClient as any, { bookings: BOOKINGS, properties: PROPS, buildings: SOLD_B, expenses: EXPENSES, today: "2026-12-08", ownership: OWN }))
+  await setSel([...document.querySelectorAll("select")][0] as HTMLSelectElement, "2025"); await setSel(document.querySelectorAll("select")[1] as HTMLSelectElement, "2024")
+  const polOwn = r2(800 * 6 * 0.25) + r2(600 * 181 / 365 * 0.25) + r2(1200 * 181 / 365 * 0.25)
+  const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`
+  check("compare", "Polonia sold Jun 30, 2025: portfolio 2025 = Lawrence 15,600 + Polonia's first half", usd(15600 + polOwn), cellOf("ownershipCosts", 1))
+  check("compare", "operating profit unchanged by the sale date", String(op), cellOf("profit", 1).replace(/[$,]/g, ""))
+  check("compare", "Polonia note names the sale date", true, /owned until 2025-06-30: ownership costs stop after that date/.test(text($('tr[data-unit="Polonia"]'))))
+  check("compare", "Lawrence (no date): no sale note", false, /owned until/.test(text($('tr[data-unit="Lawrence Upper"]'))))
   await React.act(async () => root.unmount())
   console.warn = warn
 }
 
 async function main() {
   math()
+  ownedUntil()
+  await loaderBeforeMigration()
   doubleCount()
   await migration()
   await pages()

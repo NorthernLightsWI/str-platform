@@ -7,7 +7,7 @@ import { useState, useTransition } from "react"
 import { Check, Loader2 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { OWNERSHIP_YEARS } from "@/lib/ownership"
-import { saveOwnershipCosts, saveShortTermShare } from "@/app/actions/ownership"
+import { saveOwnedUntil, saveOwnershipCosts, saveShortTermShare } from "@/app/actions/ownership"
 
 export type OwnershipTabRow = {
   building: string; year: number
@@ -15,7 +15,7 @@ export type OwnershipTabRow = {
   annual_insurance: number | null; annual_property_tax: number | null
   source: string | null; source_detail: string | null; note: string | null
 }
-export type OwnershipTabBuilding = { building: string; kind: "single" | "duplex"; short_term_share_pct: number | null; upper_split_pct: number | null }
+export type OwnershipTabBuilding = { building: string; kind: "single" | "duplex"; short_term_share_pct: number | null; upper_split_pct: number | null; owned_until?: string | null }
 
 const money = (v: number | null) => (v == null ? "" : String(v))
 const inputCls = "w-28 rounded-md border border-input bg-background px-2 py-1 text-right text-sm tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20"
@@ -87,7 +87,26 @@ function ShareSetting({ b }: { b: OwnershipTabBuilding }) {
   )
 }
 
-export function OwnershipTab({ buildings, rows }: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[] }) {
+function OwnedUntilSetting({ b, available }: { b: OwnershipTabBuilding; available: boolean }) {
+  const [date, setDate] = useState(b.owned_until ?? "")
+  const [msg, setMsg] = useState<string | null>(null)
+  const [pending, start] = useTransition()
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="owned-until-setting">
+      <label htmlFor={`owned-until-${b.building}`}>Owned until (sale date)</label>
+      <input id={`owned-until-${b.building}`} type="date" value={date} onChange={e => setDate(e.target.value)} data-testid="owned-until"
+        className="rounded-md border border-input bg-background px-2 py-1 text-sm" />
+      <button type="button" disabled={pending} onClick={() => start(async () => { const r = await saveOwnedUntil(b.building, date); setMsg(r.error ?? "Saved") })}
+        className="rounded-md border border-border px-2 py-1 font-medium text-foreground hover:bg-muted disabled:opacity-50">Save date</button>
+      {msg && <span>{msg}</span>}
+      <span className="basis-full">
+        {available ? "Empty = still owned. Compare counts mortgage, insurance and property tax only up to this date." : "Needs database migration 20261215000002_ownership_owned_until.sql before a date can be saved."}
+      </span>
+    </div>
+  )
+}
+
+export function OwnershipTab({ buildings, rows, ownedUntilAvailable = true }: { buildings: OwnershipTabBuilding[]; rows: OwnershipTabRow[]; ownedUntilAvailable?: boolean }) {
   const find = (b: string, y: number) => rows.find(r => r.building === b && r.year === y)
   const missingCount = buildings.reduce((n, b) => n + OWNERSHIP_YEARS.filter(y => {
     const r = find(b.building, y)
@@ -109,6 +128,7 @@ export function OwnershipTab({ buildings, rows }: { buildings: OwnershipTabBuild
             <span className="text-xs text-muted-foreground">{b.kind === "duplex" ? `Duplex: Upper ${b.upper_split_pct ?? 50}% / Lower ${100 - Number(b.upper_split_pct ?? 50)}%` : `Single building: ${b.short_term_share_pct ?? 100}% counted as short-term`}</span>
           </div>
           {b.kind === "single" && <div className="mb-3"><ShareSetting b={b} /></div>}
+          <div className="mb-3"><OwnedUntilSetting b={b} available={ownedUntilAvailable} /></div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead><tr className="border-b border-border text-xs text-muted-foreground">

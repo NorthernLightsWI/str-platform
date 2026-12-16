@@ -134,6 +134,7 @@ export function comparePeriods(
 export type CompareProperty = { id: string; name: string; parent_property_id: string | null; is_active: boolean }
 export type UnitBuilding = ExpenseBuilding & {
   whole_property_id?: string | null; upper_property_id?: string | null; lower_property_id?: string | null
+  owned_until?: string | null   // sale date: ownership costs stop after it (lib/ownership.ts)
 }
 
 export type CompareUnit = {

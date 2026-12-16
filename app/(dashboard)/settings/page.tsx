@@ -60,7 +60,7 @@ export default async function SettingsPage() {
     { data: settingsData }, { data: usersData }, { data: logData },
     { data: propData }, { data: plPropData }, { data: benchPropData }, { data: comp90Data },
     { data: thermostatDeviceData }, { data: thermostatSettingsData }, { data: thermostatEventData },
-    { data: climateData }, { data: ownershipBuildingData }, { data: ownershipRowData }, { data: rentData },
+    { data: climateData }, { data: ownershipBuildingData }, { data: ownershipRowData }, { data: rentData }, { data: ownedUntilData },
   ] = await Promise.all([
     admin.from("app_settings").select("key, value"),
     admin.from("profiles").select("id, email, full_name, role, created_at").order("created_at"),
@@ -78,6 +78,8 @@ export default async function SettingsPage() {
     (admin as any).from("visible_ownership_costs").select("building, year, monthly_mortgage, mortgage_includes_escrow, annual_insurance, annual_property_tax, source, source_detail, note"),
     // Empty (not an error) before the long_term_rents migration is applied.
     (admin as any).from("visible_long_term_rents").select("id, building, unit_label, monthly_rent, start_date, end_date, note").order("start_date"),
+    // Sale dates: an error (empty) before the owned_until migration is applied, so read on their own.
+    (admin as any).from("expense_buildings").select("building, owned_until"),
   ])
 
   const rawSettings: Record<string, string> = {}
@@ -357,7 +359,9 @@ export default async function SettingsPage() {
         ownershipProps={{
           // Buildings whose listings are all hidden are left out, like the visible_* views.
           buildings: ((ownershipBuildingData as any[] | null) ?? []).filter(b => [b.whole_property_id, b.upper_property_id, b.lower_property_id].filter(Boolean)
-            .some((id: string) => !hiddenIds.includes(id))).map(b => ({ building: b.building, kind: b.kind, short_term_share_pct: b.short_term_share_pct == null ? null : Number(b.short_term_share_pct), upper_split_pct: b.upper_split_pct == null ? null : Number(b.upper_split_pct) })),
+            .some((id: string) => !hiddenIds.includes(id))).map(b => ({ building: b.building, kind: b.kind, short_term_share_pct: b.short_term_share_pct == null ? null : Number(b.short_term_share_pct), upper_split_pct: b.upper_split_pct == null ? null : Number(b.upper_split_pct),
+              owned_until: ((ownedUntilData as any[] | null) ?? []).find(o => o.building === b.building)?.owned_until?.slice(0, 10) ?? null })),
+          ownedUntilAvailable: !!ownedUntilData,
           rows: ((ownershipRowData as any[] | null) ?? []).map(r => ({ ...r, monthly_mortgage: r.monthly_mortgage == null ? null : Number(r.monthly_mortgage), annual_insurance: r.annual_insurance == null ? null : Number(r.annual_insurance), annual_property_tax: r.annual_property_tax == null ? null : Number(r.annual_property_tax) })),
         }}
       />

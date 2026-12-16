@@ -10,7 +10,7 @@ import {
   type CategoryAmount, type Period, type PortfolioMetrics, type UnitBuilding, type UnitMetrics,
 } from "@/lib/compare"
 import { buildingCoreExpenses, buildingOwnership, buildingProfit, longTermIncome, type BuildingProfit, type LongTermRent } from "@/lib/building"
-import { ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, type OwnershipCostRow, type OwnershipParts } from "@/lib/ownership"
+import { ownedUntilOf, ownershipForUnit, periodShare, portfolioOwnership, profitAfterOwnership, type OwnershipCostRow, type OwnershipParts } from "@/lib/ownership"
 
 // Display names for expense categories (the stored names stay as imported).
 const CATEGORY_LABEL: Record<string, string> = { "Furnishings & Decor": "Furniture & decor" }
@@ -217,6 +217,9 @@ export function CompareClient({ bookings, properties, buildings, expenses, today
       const up = Number(r.building.upper_split_pct ?? 50)
       n.push(`shared costs split ${up % 1 ? up.toFixed(1) : up}/${(100 - up) % 1 ? (100 - up).toFixed(1) : 100 - up}`)
     }
+    const sold = ownedUntilOf(r.building)
+    if (sold && (r.curOwn?.cutAt || r.curOwn?.afterSale || r.prevOwn?.cutAt || r.prevOwn?.afterSale))
+      n.push(`owned until ${sold}: ownership costs stop after that date (change it in Settings → Ownership costs)`)
     if (!r.building) n.push("no expense data for this unit, so no profit")
     return n
   }

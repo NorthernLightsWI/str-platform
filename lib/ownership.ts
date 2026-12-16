@@ -8,6 +8,9 @@
 // A unit's part of its building: duplex Upper = the building's upper split (50%), Lower = the rest; a single
 // building = its short-term share (Morrison 25%, the same share used for its shared utilities, snow and lawn;
 // 100% elsewhere). With mortgage_includes_escrow, insurance and tax are inside the mortgage and not added again.
+// Sold buildings: owned_until (expense_buildings, optional) ends the costs on that date, inclusive. A period that
+// overlaps it counts only up to it (mortgage by months, insurance and tax by days); a period entirely after it is $0.
+// Empty (or the column not there yet) = owned the whole period.
 // NULL is "not entered", never 0. A unit with anything missing has no ownership total, and a portfolio total
 // over units with missing data is marked incomplete.
 
@@ -23,7 +26,7 @@ export type OwnershipCostRow = {
   source?                  : string | null
   note?                    : string | null
 }
-export type OwnershipBuilding = { building: string; kind: BuildingKind; upper_split_pct?: number | string | null; short_term_share_pct?: number | string | null }
+export type OwnershipBuilding = { building: string; kind: BuildingKind; upper_split_pct?: number | string | null; short_term_share_pct?: number | string | null; owned_until?: string | null }
 export type PeriodRange = { start: string; end: string }   // YYYY-MM-DD, both inclusive, inside one calendar year
 
 // Expense categories that are ownership costs: left out of Compare expense totals so they count once.
@@ -52,6 +55,19 @@ export function periodShare(p: PeriodRange): { year: number; months: number; yea
   return { year, months, yearFraction: days / daysInYear(year), days }
 }
 
+/** A valid owned-until date (YYYY-MM-DD), else null (= owned the whole time). */
+export function ownedUntilOf(b: { owned_until?: string | null } | null | undefined): string | null {
+  const d = b?.owned_until ? String(b.owned_until).slice(0, 10) : ""
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(ms(d)) ? d : null
+}
+
+/** The part of a period the building was owned: the period cut at owned_until; null when it is entirely after it. */
+export function ownedPart(p: PeriodRange, ownedUntil: string | null): PeriodRange | null {
+  if (!ownedUntil || ownedUntil >= p.end) return { start: p.start, end: p.end }
+  if (ownedUntil < p.start) return null
+  return { start: p.start, end: ownedUntil }
+}
+
 /** The unit's part of its building's ownership costs (0-1). */
 export function unitOwnershipShare(b: OwnershipBuilding, scope: UnitScope): number {
   if (b.kind === "duplex") {
@@ -69,19 +85,26 @@ export type OwnershipParts = {
   total    : number | null   // null unless everything needed is entered
   missing  : string[]        // "mortgage", "insurance", "property tax"
   share    : number          // the unit's part of the building
+  ownedUntil?: string | null // the sale date, when the building was sold
+  cutAt    ?: string | null  // the period was cut at the sale date
+  afterSale?: boolean        // the whole period is after the sale: $0
 }
 
 /** A unit's ownership costs for a period. row = the building's row for that year (undefined = nothing entered). */
 export function ownershipForUnit(row: OwnershipCostRow | undefined, b: OwnershipBuilding, scope: UnitScope, p: PeriodRange): OwnershipParts {
   const share = unitOwnershipShare(b, scope)
-  const { months, yearFraction } = periodShare(p)
+  const ownedUntil = ownedUntilOf(b)
+  const owned = ownedPart(p, ownedUntil)
   const escrow = !!row?.mortgage_includes_escrow
+  if (!owned) return { mortgage: 0, insurance: 0, tax: 0, escrow, total: 0, missing: [], share, ownedUntil, cutAt: null, afterSale: true }
+  const cutAt = owned.end !== p.end ? owned.end : null
+  const { months, yearFraction } = periodShare(owned)
   const val = (v: number | null | undefined, f: number) => (v == null ? null : round2(Number(v) * f * share))
   const mortgage  = val(row?.monthly_mortgage, months)
   const insurance = escrow ? 0 : val(row?.annual_insurance, yearFraction)
   const tax       = escrow ? 0 : val(row?.annual_property_tax, yearFraction)
   const missing = [mortgage == null && "mortgage", insurance == null && "insurance", tax == null && "property tax"].filter(Boolean) as string[]
-  return { mortgage, insurance, tax, escrow, total: missing.length ? null : round2(mortgage! + insurance! + tax!), missing, share }
+  return { mortgage, insurance, tax, escrow, total: missing.length ? null : round2(mortgage! + insurance! + tax!), missing, share, ownedUntil, cutAt, afterSale: false }
 }
 
 /** Sum over units; incomplete when any unit has costs missing. total is null when nothing is entered at all. */

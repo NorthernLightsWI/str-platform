@@ -57,7 +57,8 @@ export default async function ComparePage() {
     id: p.id, name: p.internal_name || p.external_name, parent_property_id: p.parent_property_id, is_active: p.is_active,
   }))
 
-  const { buildings, rows: expenses } = await loadExpenseData(supabase)
+  // With the sale dates (Settings -> Ownership costs, "Owned until"); before that migration, none (owned all year).
+  const { buildings, rows: expenses } = await loadExpenseData(supabase, { withOwnedUntil: true })
 
   // Ownership costs (Settings -> Ownership costs). If they cannot be read (e.g. before the migration), every unit
   // shows "not entered" for them and the rest of the page is unchanged.
