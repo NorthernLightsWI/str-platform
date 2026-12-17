@@ -1825,7 +1825,7 @@ export function SettingsClient({
 
   const TABS: { value: Tab; label: string; icon: React.ElementType }[] = [
     { value: "integrations", label: "Integrations", icon: Plug        },
-    { value: "guestfeedback", label: `Guest feedback${guestFeedback?.proposals.some(p => p.status === "new") ? ` (${guestFeedback.proposals.filter(p => p.status === "new").length})` : ""}`, icon: MessageSquare },
+    { value: "guestfeedback", label: `Guest feedback${guestFeedback?.toReview.length ? ` (${guestFeedback.toReview.length})` : ""}`, icon: MessageSquare },
     { value: "pricelabs",    label: "PriceLabs",    icon: Database    },
     { value: "benchmarks",   label: "Benchmarks",   icon: BarChart2   },
     { value: "thermostats",  label: "Thermostats",  icon: Activity    },

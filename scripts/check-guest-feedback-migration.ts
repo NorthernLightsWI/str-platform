@@ -9,6 +9,9 @@
 //   - admin-only: anon, a cleaner and maintenance can neither read nor write; an admin can read and review
 //   - no visible_* view for these tables; the overlap guard allows one running guest_feedback run
 //   - safe to apply twice (rows and the kill switch kept)
+// Then 20261217000001_guest_feedback_backfill.sql: lookback_days (default 30, 1-365), duplicate_of, the issue link
+// (cleared when the issue is deleted), handled only on approved proposals, the updated_at behaviour Undo relies on,
+// safe to apply twice.
 
 import { execSync } from "child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "fs"
@@ -20,6 +23,7 @@ const PGLITE = "0.3.14"
 const ROOT = join(__dirname, "..")
 const MIGS = join(ROOT, "supabase/migrations")
 const NEW = "20261216000001_guest_feedback.sql"
+const BACKFILL = "20261217000001_guest_feedback_backfill.sql"
 const ADMIN = "00000000-0000-0000-0000-000000000001", CLEAN = "00000000-0000-0000-0000-000000000002", MAINT = "00000000-0000-0000-0000-000000000004"
 
 const lines: { name: string; e: string; a: string; ok: boolean }[] = []
@@ -111,6 +115,39 @@ async function main() {
   const again = await db.exec(MIG).then(() => "ok", (e: Error) => e.message)
   check("applies twice; rows, approval and kill switch kept", "ok 3 approved true 1",
     `${again} ${(await q("SELECT count(*)::int n FROM guest_feedback_proposals"))[0].n} ${(await q("SELECT status FROM guest_feedback_proposals WHERE source_message_id = 101"))[0].status} ${(await q("SELECT enabled FROM guest_feedback_scan_state"))[0].enabled} ${(await q("SELECT count(*)::int n FROM guest_feedback_scan_state"))[0].n}`)
+
+  // ── 20261217000001_guest_feedback_backfill.sql (look-back, grouping, issue link, handled) ──
+  check("the backfill migration is in the folder", true, files.includes(BACKFILL))
+  const enabledBefore = (await q("SELECT enabled FROM guest_feedback_scan_state"))[0].enabled
+  const BF = readFileSync(join(MIGS, BACKFILL), "utf8")
+  check("backfill migration applies", "ok", await db.exec(BF).then(() => "ok", (e: Error) => e.message))
+  check("lookback_days defaults to 30; cap and kill switch unchanged", `30 50 ${enabledBefore}`, (r => `${r.lookback_days} ${r.ai_daily_cap} ${r.enabled}`)((await q("SELECT * FROM guest_feedback_scan_state"))[0]))
+  check("lookback_days: 0 and 366 refused, 1 / 240 / 365 fine", "refused refused ok ok ok",
+    [await fails("UPDATE guest_feedback_scan_state SET lookback_days = 0"), await fails("UPDATE guest_feedback_scan_state SET lookback_days = 366"),
+     await fails("UPDATE guest_feedback_scan_state SET lookback_days = 1"), await fails("UPDATE guest_feedback_scan_state SET lookback_days = 240"), await fails("UPDATE guest_feedback_scan_state SET lookback_days = 365")].join(" "))
+  check("existing proposals: not handled, no group, no issue", "false null null", (r => `${r.handled} ${r.duplicate_of} ${r.maintenance_issue_id}`)((await q("SELECT * FROM guest_feedback_proposals WHERE source_message_id = 108"))[0]))
+  const rootId = (await q("SELECT id FROM guest_feedback_proposals WHERE source_message_id = 108"))[0].id
+  await db.query("INSERT INTO guest_feedback_proposals (property_id, category, note, source_thread_id, source_message_id, message_date, duplicate_of) VALUES ($1, 'other', 'Unit 2 thermostat stuck', 1, 110, now(), $2)", [prop, rootId])
+  check("duplicate_of must be a real proposal", "refused", await fails("INSERT INTO guest_feedback_proposals (property_id, category, note, source_thread_id, source_message_id, message_date, duplicate_of) VALUES ($1, 'other', 'x', 1, 111, now(), gen_random_uuid())", [prop]))
+  check("handled on a new or dismissed proposal is refused; on approved fine", "refused refused ok",
+    [await fails("UPDATE guest_feedback_proposals SET handled = true WHERE source_message_id = 110"),
+     await fails("UPDATE guest_feedback_proposals SET status = 'dismissed', reviewed_at = now(), handled = true WHERE source_message_id = 110"),
+     await fails("UPDATE guest_feedback_proposals SET status = 'approved', reviewed_at = now(), handled = true WHERE source_message_id = 110")].join(" "))
+  const issue = (await q("INSERT INTO maintenance_issues (property_id, title, status, resolved_at) VALUES ($1, 'Unit 2 thermostat stuck', 'resolved', now()) RETURNING id, created_at, updated_at", [prop]))[0]
+  check("a new issue has updated_at = created_at (Undo's 'not edited' test)", true, +new Date(issue.created_at) === +new Date(issue.updated_at))
+  await db.query("UPDATE guest_feedback_proposals SET maintenance_issue_id = $1 WHERE source_message_id = 110", [issue.id])
+  check("maintenance_issue_id must be a real issue", "refused", await fails("UPDATE guest_feedback_proposals SET maintenance_issue_id = gen_random_uuid() WHERE source_message_id = 110"))
+  await db.exec("SELECT pg_sleep(0.01)")
+  await db.query("UPDATE maintenance_issues SET notes = 'edited' WHERE id = $1", [issue.id])
+  const edited = (await q("SELECT created_at, updated_at FROM maintenance_issues WHERE id = $1", [issue.id]))[0]
+  check("an edit moves updated_at (the trigger), so Undo sees it", true, +new Date(edited.updated_at) > +new Date(edited.created_at))
+  await db.query("DELETE FROM maintenance_issues WHERE id = $1", [issue.id])
+  check("deleting the issue clears the link, the proposal stays", "1 null", (r => `${r.length} ${r[0]?.maintenance_issue_id}`)(await q("SELECT * FROM guest_feedback_proposals WHERE source_message_id = 110")))
+  await db.query("DELETE FROM guest_feedback_proposals WHERE id = $1", [rootId])
+  check("deleting a group root clears duplicate_of on its members", "null", (await q("SELECT duplicate_of FROM guest_feedback_proposals WHERE source_message_id = 110"))[0].duplicate_of)
+  await db.exec("UPDATE guest_feedback_scan_state SET lookback_days = 240")
+  check("backfill migration applies twice; look-back kept, constraint not duplicated", "ok 240 1",
+    `${await db.exec(BF).then(() => "ok", (e: Error) => e.message)} ${(await q("SELECT lookback_days FROM guest_feedback_scan_state"))[0].lookback_days} ${(await q("SELECT count(*)::int n FROM pg_constraint WHERE conname = 'guest_feedback_proposals_handled_is_approved'"))[0].n}`)
   await db.close()
 
   for (const l of lines) console.log(`${l.ok ? "PASS" : "FAIL"}  ${l.name}${l.ok ? "" : `: expected ${l.e}, got ${l.a}`}`)

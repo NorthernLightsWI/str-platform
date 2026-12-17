@@ -315,6 +315,130 @@ async function scan() {
     [...PII, ...RAW_TEXT, TOKEN, AIKEY].filter(p => JSON.stringify(Object.fromEntries(Object.entries(db.tables).filter(([t]) => t !== "app_settings"))).includes(p) || logs.join("\n").includes(p)).join(", "))
 }
 
+// ── 3b. Backfill: look-back from the state row, oldest first, oldest 5 unseen, grouping ──
+async function backfill() {
+  const DAY = 86_400_000
+  const iso = (daysAgo: number, h = 0) => new Date(NOW.getTime() - daysAgo * DAY + h * 3_600_000).toISOString()
+  type W = { threads: any[]; messages: Record<number, any[]> }
+  const mk = (state: Record<string, unknown>) => {
+    const db = new FakeSupabase()
+    db.add("properties", { id: "p1", ownerrez_id: "501", is_hidden: false })
+    db.add("properties", { id: "p2", ownerrez_id: "502", is_hidden: false })
+    db.add("app_settings", { key: "ownerrez_oauth_token", value: TOKEN }); db.add("app_settings", { key: "anthropic_api_key", value: AIKEY })
+    db.add("guest_feedback_scan_state", { id: true, enabled: true, ai_daily_cap: 1000, ai_calls_today: 0, ai_calls_date: null, ...state })
+    return db
+  }
+  // OwnerRez fake: threads paged 100 at a time (like the real API), messages paged too
+  const orCalls: string[] = []
+  const orFor = (w: W) => async (url: string) => {
+    orCalls.push(url)
+    const u = new URL(url)
+    const lim = Math.min(Number(u.searchParams.get("limit") ?? 20), 100), off = Number(u.searchParams.get("offset") ?? 0)
+    const tid = Number(u.searchParams.get("threadId"))
+    const list = u.pathname === "/v2/threads" ? w.threads : (w.messages[tid] ?? [])
+    const base = u.pathname === "/v2/threads" ? "/v2/threads?" : `/v2/messages?threadId=${tid}&`
+    const body = { items: list.slice(off, off + lim), limit: lim, offset: off, guest: { first_name: "Jane", last_name: "Guestperson" },
+      next_page_url: off + lim < list.length ? `${base}limit=${lim}&offset=${off + lim}` : null }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => JSON.parse(JSON.stringify(body)) }
+  }
+  // The AI echoes a note made from the message ("Note: ..."), so notes can be chosen per message
+  const sent: string[] = []
+  const ai = fakeAnthropic(t => {
+    sent.push(t)
+    const m = /NOTE\[([^\]]+)\]/.exec(t)
+    return { body: aiMessage(m ? JSON.stringify({ found: true, category: /UPGRADE/.test(t) ? "upgrade" : "maintenance", note: m[1] }) : '{"found":false,"category":"none","note":""}') }
+  }, [])
+  const run = (db: FakeSupabase, w: W, now = NOW) => runGuestFeedbackScan({ db, ownerRezFetch: orFor(w) as any, anthropicFetch: ai, now: () => now, sleep: async () => {} })
+  const g = (id: number, tid: number, daysAgo: number, text: string, role = "guest") => msg(id, tid, role, iso(daysAgo), text)
+
+  // a) 20 threads over the last 200 days + 1 at 250 days; look-back 240: oldest first, 15 then 5
+  const threads = Array.from({ length: 20 }, (_, i) => thread(50000 + i, 501, 60000 + i, iso(10 + i * 10)))
+  threads.push(thread(50099, 501, 60099, iso(250)))
+  const w1: W = { threads, messages: Object.fromEntries(threads.map(t => [t.id, [g(t.last_message_id, t.id, Math.round((NOW.getTime() - Date.parse(t.last_message_date_utc)) / DAY), "Just a question about parking spaces")]])) }
+  const db1 = mk({ lookback_days: 240 })
+  let r = await run(db1, w1)
+  const seenIds = () => db1.rows("guest_feedback_thread_state").map(s => s.thread_id).sort((a, b) => a - b)
+  check("backfill", "look-back 240 from the state row: 20 threads in the window (250 days left out)", "240 20", `${r.lookbackDays} ${r.threadsChanged}`)
+  check("backfill", "first run: the 15 OLDEST threads, 5 waiting", "15 5 50005-50019", `${r.threadsScanned} ${r.threadsWaiting} ${seenIds()[0]}-${seenIds()[14]}`)
+  r = await run(db1, w1)
+  check("backfill", "second run: the remaining 5, nothing waiting", "5 0 20", `${r.threadsScanned} ${r.threadsWaiting} ${seenIds().length}`)
+  r = await run(db1, w1)
+  check("backfill", "third run: nothing changed, no messages read", "0 0", `${r.threadsChanged} ${r.threadsScanned}`)
+  const db1b = mk({})
+  r = await run(db1b, w1)
+  check("backfill", "no lookback_days (before the migration): 30 days, newest first", "30 3 50000", `${r.lookbackDays} ${r.threadsChanged} ${db1b.rows("guest_feedback_thread_state").map(s => s.thread_id).sort()[0]}`)
+  const db1c = mk({ lookback_days: 999 })
+  check("backfill", "a look-back out of range is treated as 30", 30, (await run(db1c, w1)).lookbackDays)
+
+  // b) 16 pages of threads (1,600): all read
+  const many: W = { threads: Array.from({ length: 1600 }, (_, i) => thread(70000 + i, 999, 80000 + i, iso(5 + (i % 200)))), messages: {} }
+  orCalls.length = 0
+  r = await run(mk({ lookback_days: 240 }), many)
+  check("backfill", "1,600 threads: 16 list pages read (the old limit was 3)", "16 1600", `${orCalls.filter(c => c.includes("/v2/threads")).length} ${r.threadsListed}`)
+
+  // c) One thread, 8 guest messages: oldest 5 this run, the other 3 next run; none twice
+  const eight = Array.from({ length: 8 }, (_, i) => g(90000 + i, 51000, 100 - i * 10, `Problem number ${i}: the dishwasher is not draining NOTE[Dishwasher issue ${i} ${"abcdefgh"[i]}x]`))
+  eight.push(g(90100, 51000, 1, "Thanks for everything, see you", "owner"))
+  const w3: W = { threads: [thread(51000, 501, 90100, iso(1))], messages: { 51000: eight } }
+  const db3 = mk({ lookback_days: 240 })
+  sent.length = 0
+  r = await run(db3, w3)
+  const st = () => db3.rows("guest_feedback_thread_state")[0]
+  check("oldest5", "run 1: the 5 OLDEST guest messages sent; state at the 5th; thread still waiting", "5 0,1,2,3,4 90004 1 1",
+    `${sent.length} ${sent.map(t => /Problem number (\d)/.exec(t)?.[1]).join(",")} ${st().last_message_id} ${r.threadsPartial} ${r.threadsWaiting}`)
+  sent.length = 0
+  r = await run(db3, w3)
+  check("oldest5", "run 2: the other 3, then the thread is done (state = its last message)", "3 5,6,7 90100 0 0",
+    `${sent.length} ${sent.map(t => /Problem number (\d)/.exec(t)?.[1]).join(",")} ${st().last_message_id} ${r.threadsPartial} ${r.threadsWaiting}`)
+  sent.length = 0
+  r = await run(db3, w3)
+  check("oldest5", "run 3: nothing sent", "0 0", `${sent.length} ${r.threadsScanned}`)
+  check("oldest5", "8 proposals, one per message", 8, db3.rows("guest_feedback_proposals").length)
+
+  // d) The daily cap stops mid-thread: what was done is kept, the rest continues the next day
+  const db4 = mk({ lookback_days: 240, ai_daily_cap: 2 })
+  sent.length = 0
+  r = await run(db4, w3)
+  check("cap", "cap 2: 2 sent, state at the 2nd message, cap reported, thread waiting", "2 90001 true 1",
+    `${sent.length} ${db4.rows("guest_feedback_thread_state")[0]?.last_message_id} ${r.capReached} ${r.threadsWaiting}`)
+  sent.length = 0
+  r = await run(db4, w3, new Date(NOW.getTime() + DAY))
+  check("cap", "next day: continues with messages 2 and 3 (none repeated)", "2,3", sent.map(t => /Problem number (\d)/.exec(t)?.[1]).join(","))
+
+  // e) Grouping: similar notes for the same property and category point at the earliest; others do not
+  const notes = [
+    [93000, 200, "Kitchen faucet drips constantly."],
+    [93001, 150, "The kitchen faucet is leaking."],
+    [93002, 100, "Wifi drops in the bedroom."],
+    [93003, 50, "Faucet in the kitchen keeps dripping."],
+  ] as const
+  const w5: W = {
+    threads: [thread(52000, 501, 93003, iso(50)), thread(52001, 502, 93100, iso(40)), thread(52002, 501, 93200, iso(30))],
+    messages: {
+      52000: notes.map(([id, d, n]) => g(id, 52000, d, `Something to report here please NOTE[${n}]`)),
+      52001: [g(93100, 52001, 40, "Same thing at the other house NOTE[Kitchen faucet drips constantly.]")],
+      52002: [g(93200, 52002, 30, "UPGRADE idea for you NOTE[Kitchen faucet with a sprayer would help.]")],
+    },
+  }
+  const db5 = mk({ lookback_days: 240 })
+  r = await run(db5, w5)
+  const P = (sid: number) => db5.rows("guest_feedback_proposals").find(p => p.source_message_id === sid)!
+  const root = P(93000).id
+  check("group", "faucet notes: the first is the root, the 2 similar ones point at it", `null ${root} ${root}`, `${P(93000).duplicate_of} ${P(93001).duplicate_of} ${P(93003).duplicate_of}`)
+  check("group", "wifi (not similar), the other property, another category: no group", "null null null", `${P(93002).duplicate_of} ${P(93100).duplicate_of} ${P(93200).duplicate_of}`)
+  check("group", "nothing dropped: 6 proposals, 2 grouped", "6 6 2", `${db5.rows("guest_feedback_proposals").length} ${r.proposals} ${r.grouped}`)
+  // A later run: a new similar message joins the existing group (root from the database)
+  w5.messages[52000].push(g(93004, 52000, 5, "Again NOTE[Kitchen faucet still drips.]"))
+  w5.threads[0] = thread(52000, 501, 93004, iso(5))
+  r = await run(db5, w5)
+  check("group", "a later run: joins the group found in the database", `${root} 1`, `${P(93004).duplicate_of} ${r.grouped}`)
+  check("group", "proposals hold only the note and ids (no message text)", false, JSON.stringify(db5.rows("guest_feedback_proposals")).includes("Something to report"))
+  // f) Deployed before the migration (no duplicate_of column): proposals are saved without a group, not lost
+  const db6 = mk({ lookback_days: 240 })
+  db6.beforeInsert = (t, row) => (t === "guest_feedback_proposals" && "duplicate_of" in row ? { code: "PGRST204", message: "Could not find the 'duplicate_of' column" } : null)
+  r = await run(db6, { threads: [thread(52000, 501, 93003, iso(50))], messages: { 52000: notes.map(([id, d, n]) => g(id, 52000, d, `Something to report here please NOTE[${n}]`)) } })
+  check("group", "before the migration: all 4 saved without a group, none dropped", "4 4 0 0", `${db6.rows("guest_feedback_proposals").length} ${r.proposals} ${r.grouped} ${r.findingsDropped}`)
+}
 // ── 4. The route ────────────────────────────────────────────────────────────
 async function route() {
   const SECRET = "0123456789abcdef".repeat(4)
@@ -415,6 +539,7 @@ async function main() {
   redaction()
   await aiAnswer()
   await scan()
+  await backfill()
   await route()
   await migration()
   const w = Math.max(...lines.map(l => l.area.length + l.name.length + 3))

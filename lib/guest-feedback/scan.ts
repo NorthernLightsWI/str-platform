@@ -5,15 +5,18 @@
 // Each run:
 //   1. kill switch off -> return at once (no OwnerRez or AI call, no log row)
 //   2. overlap guard: one running scan at a time (sync_log, sync_type 'guest_feedback'); a second is logged 'skipped'
-//   3. GET /v2/threads (up to 3 pages); keep threads with a message in the last 30 days whose last_message_id or
-//      last_message_date_utc changed since the saved state; newest first, at most 15 per run
+//   3. GET /v2/threads (up to 20 pages); keep threads with a message within the look-back (state.lookback_days,
+//      default 30) whose last_message_id or last_message_date_utc changed since the saved state; at most 15 per run:
+//      newest first normally, OLDEST first when the look-back is above 30 days (a backfill)
 //   4. per thread: map OwnerRez property_id -> our property (none or hidden: skipped, state advanced);
 //      GET /v2/messages?threadId=&limit=100 (following next_page_url, up to 5 pages); only messages from the guest
-//      (from_role "guest"; OwnerRez also has "owner" and "support"), not drafts, newer than the saved state and the
-//      30-day window (at most the newest 5 per thread); redact; one AI call per message within the daily cap;
-//      a valid finding becomes a proposal (one per message, ever)
-//   5. a thread's state advances only when it was fully processed; a failed thread (OwnerRez or AI error) or one cut
-//      off by the daily cap is retried next run
+//      (from_role "guest"; OwnerRez also has "owner" and "support"), not drafts, newer than the saved state and
+//      within the look-back; the OLDEST 5 unseen per run; redact; one AI call per message within the daily cap;
+//      a valid finding becomes a proposal (one per message, ever), grouped with an earlier similar note for the same
+//      property and category (duplicate_of, see similar.ts)
+//   5. the thread's state moves to its last message when all is handled, or to the last message handled when more
+//      remain or the daily cap stopped the run (the next run continues after it); a failed thread keeps what it
+//      finished and retries the rest next run
 //
 // Stored and logged: ids, dates, counts, the AI's short note. Never message text, guest names or contact details,
 // the OAuth token or the AI key. Errors are logged as path + HTTP status only.
@@ -22,13 +25,16 @@ import { todayLocal } from "@/lib/local-date"
 import { redact } from "./redact"
 import { classifyMessage, type Finding } from "./classify"
 import { ownerRezReader, OwnerRezRateLimited, type OwnerRezFetch, type OwnerRezReader } from "./ownerrez"
+import { findGroupRoot } from "./similar"
 
 export const SYNC_TYPE          = "guest_feedback"
 export const MAX_THREADS_PER_RUN = 15
 export const MAX_MESSAGES_PER_THREAD = 5
-export const MAX_THREAD_PAGES   = 3
+export const MAX_THREAD_PAGES   = 20      // 100 threads a page; 240 days needed 16 pages
 export const MAX_MESSAGE_PAGES  = 5       // per thread, 100 messages a page
-export const LOOKBACK_DAYS      = 30
+export const LOOKBACK_DAYS      = 30      // default; the admin sets guest_feedback_scan_state.lookback_days (1-365)
+export const MAX_LOOKBACK_DAYS  = 365
+export const GROUP_WINDOW_DAYS  = 365     // similar notes within a year are grouped
 export const MIN_TEXT_CHARS     = 15      // shorter (after redaction) is never sent: "Thanks!", "On our way"
 const STALE_RUN_MS = 10 * 60_000
 
@@ -47,11 +53,13 @@ export type ScanResult = {
   threadsNoProperty: number; threadsFailed: number
   messagesConsidered: number; messagesTooShort: number; aiCalls: number
   proposals: number; findingsDropped: number; duplicates: number; capReached: boolean
+  grouped: number; threadsPartial: number; lookbackDays: number; threadsWaiting: number   // changed threads not finished yet
 }
 
 const empty = (): ScanResult => ({
   threadsListed: 0, threadsChanged: 0, threadsScanned: 0, threadsDeferred: 0, threadsNoProperty: 0, threadsFailed: 0,
   messagesConsidered: 0, messagesTooShort: 0, aiCalls: 0, proposals: 0, findingsDropped: 0, duplicates: 0, capReached: false,
+  grouped: 0, threadsPartial: 0, lookbackDays: 0, threadsWaiting: 0,
 })
 
 const settingString = (v: unknown): string => {
@@ -61,6 +69,11 @@ const settingString = (v: unknown): string => {
 }
 const itemsOf = (b: any): any[] => (Array.isArray(b?.items) ? b.items : Array.isArray(b) ? b : [])
 const ms = (d: unknown) => (typeof d === "string" ? Date.parse(d) : NaN)
+/** The admin-set look-back (guest_feedback_scan_state.lookback_days), 1-365; 30 when not set. */
+export function lookbackOf(state: any): number {
+  const n = Number(state?.lookback_days)
+  return Number.isInteger(n) && n >= 1 && n <= MAX_LOOKBACK_DAYS ? n : LOOKBACK_DAYS
+}
 const isGuest = (m: any) => typeof m?.from_role === "string" && /guest/i.test(m.from_role)
 
 /** Guest name strings from a messages response (kept in memory for redaction only, never stored or logged). */
@@ -125,15 +138,20 @@ export async function runGuestFeedbackScan(deps: ScanDeps): Promise<ScanResult> 
       next = typeof body?.next_page_url === "string" && body.next_page_url ? body.next_page_url : null
     }
     r.threadsListed = threads.length
-    const cutoff = now().getTime() - LOOKBACK_DAYS * 86_400_000
+    // Look-back window: set by an admin in the state row (default 30 days). Above 30 days it is a backfill: the
+    // oldest threads go first, 15 per run, resuming from the per-thread state.
+    const lookbackDays = lookbackOf(state)
+    const backfill = lookbackDays > LOOKBACK_DAYS
+    r.lookbackDays = lookbackDays
+    const cutoff = now().getTime() - lookbackDays * 86_400_000
     const recent = threads.filter(t => t?.id != null && ms(t.last_message_date_utc) >= cutoff)
-    const ids = recent.map(t => Number(t.id))
-    const { data: seenRows } = ids.length ? await db.from("guest_feedback_thread_state").select("*").in("thread_id", ids) : { data: [] }
+    // The whole seen table (one small row per thread); a filter on hundreds of ids would make a very long URL.
+    const { data: seenRows } = recent.length ? await db.from("guest_feedback_thread_state").select("*") : { data: [] }
     const seen = new Map<number, any>((seenRows ?? []).map((s: any) => [Number(s.thread_id), s]))
     const changed = recent.filter(t => {
       const s = seen.get(Number(t.id))
       return !s || Number(s.last_message_id) !== Number(t.last_message_id) || ms(s.last_message_date_utc) !== ms(t.last_message_date_utc)
-    }).sort((a, b) => ms(b.last_message_date_utc) - ms(a.last_message_date_utc))
+    }).sort((a, b) => (backfill ? 1 : -1) * (ms(a.last_message_date_utc) - ms(b.last_message_date_utc)))
     r.threadsChanged = changed.length
     const batch = changed.slice(0, MAX_THREADS_PER_RUN)
     r.threadsDeferred = changed.length - batch.length
@@ -148,17 +166,37 @@ export async function runGuestFeedbackScan(deps: ScanDeps): Promise<ScanResult> 
     let callsToday = state.ai_calls_date === today ? Number(state.ai_calls_today ?? 0) : 0
     const cap = Number(state.ai_daily_cap ?? 50)
 
+    // The thread is done: save its last message. Part done: save the last message handled, so the thread still
+    // looks changed and the next run continues after it.
     const advance = (t: any) => db.from("guest_feedback_thread_state").upsert({
       thread_id: Number(t.id), last_message_id: t.last_message_id == null ? null : Number(t.last_message_id),
       last_message_date_utc: t.last_message_date_utc ?? null, updated_at: now().toISOString(),
     }, { onConflict: "thread_id" })
+    const advanceTo = (t: any, m: any) => db.from("guest_feedback_thread_state").upsert({
+      thread_id: Number(t.id), last_message_id: Number(m.id), last_message_date_utc: m.date_utc ?? null, updated_at: now().toISOString(),
+    }, { onConflict: "thread_id" })
+
+    // Proposals already saved for a property and category (for grouping similar notes), read once per pair
+    const groupCache = new Map<string, any[]>()
+    const existingFor = async (propertyId: string, category: string) => {
+      const k = `${propertyId}|${category}`
+      if (!groupCache.has(k)) {
+        const since = new Date(now().getTime() - GROUP_WINDOW_DAYS * 86_400_000).toISOString()
+        const { data } = await db.from("guest_feedback_proposals").select("id, note, message_date, duplicate_of")
+          .eq("property_id", propertyId).eq("category", category).gte("message_date", since)
+        groupCache.set(k, (data ?? []) as any[])
+      }
+      return groupCache.get(k)!
+    }
 
     // 4. Per thread
+    let completed = 0                                                          // threads finished this run
     threadLoop:
     for (const t of batch) {
       const prop = t.property_id == null ? null : propOf.get(String(t.property_id))
-      if (!prop || prop.is_hidden) { r.threadsNoProperty++; await advance(t); continue }
+      if (!prop || prop.is_hidden) { r.threadsNoProperty++; await advance(t); completed++; continue }
       r.threadsScanned++
+      let lastDone: any = null                                                  // the last message fully handled
       try {
         // All pages of the thread (OwnerRez pages messages; long threads have more than one page)
         const body = await or.get(`/v2/messages?threadId=${encodeURIComponent(String(t.id))}&limit=100`)
@@ -173,36 +211,58 @@ export async function runGuestFeedbackScan(deps: ScanDeps): Promise<ScanResult> 
         const s = seen.get(Number(t.id))
         const lastId = s?.last_message_id == null ? null : Number(s.last_message_id)
         const lastAt = ms(s?.last_message_date_utc)
-        const candidates = all
+        // The OLDEST unseen guest messages first, at most 5 per run; a thread with more comes back next run.
+        const unseen = all
           .filter(m => m?.id != null && isGuest(m) && m.is_draft !== true && typeof m.body === "string")
           .filter(m => ms(m.date_utc) >= cutoff)
           .filter(m => lastId == null || Number(m.id) > lastId || (Number.isFinite(lastAt) && ms(m.date_utc) > lastAt))
-          .sort((a, b) => ms(a.date_utc) - ms(b.date_utc))
-          .slice(-MAX_MESSAGES_PER_THREAD)
+          .sort((a, b) => ms(a.date_utc) - ms(b.date_utc) || Number(a.id) - Number(b.id))
+        const candidates = unseen.slice(0, MAX_MESSAGES_PER_THREAD)
+        const moreLeft = unseen.length > candidates.length
 
         for (const m of candidates) {
           r.messagesConsidered++
           const text = redact(m.body, names)
-          if (text.replace(/\[(?:email|phone|name|address|link|number)\]/g, "").replace(/\s+/g, " ").trim().length < MIN_TEXT_CHARS) { r.messagesTooShort++; continue }
-          if (callsToday >= cap) { r.capReached = true; break threadLoop }       // this thread is not advanced
+          if (text.replace(/\[(?:email|phone|name|address|link|number)\]/g, "").replace(/\s+/g, " ").trim().length < MIN_TEXT_CHARS) { r.messagesTooShort++; lastDone = m; continue }
+          if (callsToday >= cap) {                                              // stop; keep what this thread finished
+            r.capReached = true
+            if (lastDone) await advanceTo(t, lastDone)
+            break threadLoop
+          }
           callsToday++; r.aiCalls++
           await db.from("guest_feedback_scan_state").update({ ai_calls_date: today, ai_calls_today: callsToday, updated_at: now().toISOString() }).eq("id", true)
           const finding: Finding | null = await classify(text, names, { apiKey: aiKey, fetch: deps.anthropicFetch })
-          if (finding === null) { r.findingsDropped++; continue }
-          if (!finding.found) continue
-          const { data: ins, error } = await db.from("guest_feedback_proposals").upsert({
+          if (finding === null) { r.findingsDropped++; lastDone = m; continue }
+          if (!finding.found) { lastDone = m; continue }
+          const existing = await existingFor(prop.id, finding.category)
+          const root = findGroupRoot(finding.note, existing)                  // similar earlier note: same group
+          const row = {
             property_id: prop.id, category: finding.category, note: finding.note,
             source_thread_id: Number(t.id), source_message_id: Number(m.id), message_date: m.date_utc,
-          }, { onConflict: "source_message_id", ignoreDuplicates: true }).select("id")
+          }
+          const save = (withGroup: boolean) => db.from("guest_feedback_proposals")
+            .upsert(withGroup ? { ...row, duplicate_of: root } : row, { onConflict: "source_message_id", ignoreDuplicates: true })
+            .select(withGroup ? "id, note, message_date, duplicate_of" : "id, note, message_date")
+          let grouped = true
+          let { data: ins, error } = await save(true)
+          // Before the backfill migration there is no duplicate_of column: save without the group rather than lose it
+          if (error && (error.code === "PGRST204" || error.code === "42703")) { grouped = false; ({ data: ins, error } = await save(false)) }
+          lastDone = m
           if (error) { r.findingsDropped++; continue }                          // e.g. the note check refused it
-          if (Array.isArray(ins) && ins.length === 0) r.duplicates++; else r.proposals++
+          if (Array.isArray(ins) && ins.length === 0) { r.duplicates++; continue }
+          r.proposals++
+          if (root && grouped) r.grouped++
+          existing.push(...((ins ?? []) as any[]))
         }
-        await advance(t)
+        if (moreLeft && lastDone) { await advanceTo(t, lastDone); r.threadsPartial++ }   // more next run
+        else { await advance(t); completed++ }
       } catch (e) {
+        if (lastDone) await advanceTo(t, lastDone).then(() => {}, () => {})   // keep what was finished
         r.threadsFailed++
         if (e instanceof OwnerRezRateLimited) break                            // stop; the next run picks up
       }
     }
+    r.threadsWaiting = r.threadsChanged - completed
     await finish("success")
     return r
   } catch (e) {

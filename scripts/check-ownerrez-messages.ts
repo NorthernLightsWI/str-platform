@@ -185,6 +185,107 @@ export async function runCheck(token: string, fetcher: Fetcher, log: (s: string)
   return { threads: threads.length, messages: messages.length, limitOk, roles: [...roles.keys()] }
 }
 
+
+// ── Backfill estimate (--estimate <days>): counts only ──────────────────────
+// Lists every thread page, keeps threads whose last message is within <days> and whose OwnerRez property is a
+// visible property in the app, reads all their message pages, and counts guest messages in the window that would
+// pass the scan's 15-character minimum after redaction. Prints counts and an AI cost range; nothing else.
+export type EstimateResult = {
+  pagesRead: number; threadsListed: number; threadsActive: number; threadsMapped: number; threadsHidden: number; threadsUnmapped: number
+  threadsRead: number; threadsFailed: number; guestMessages: number; passing: number; passingCapped5: number; threadsOver5: number
+  passingChars: number; stoppedEarly: string | null
+}
+export async function runEstimate(token: string, fetcher: Fetcher, props: { visible: Set<string>; hidden: Set<string> }, days: number,
+  log: (s: string) => void, pause: (ms: number) => Promise<void>, now = new Date()): Promise<EstimateResult> {
+  const scrub = (s: string) => (token ? s.split(token).join("[token]") : s)
+  const say = (s: string) => log(scrub(s))
+  const r: EstimateResult = { pagesRead: 0, threadsListed: 0, threadsActive: 0, threadsMapped: 0, threadsHidden: 0, threadsUnmapped: 0,
+    threadsRead: 0, threadsFailed: 0, guestMessages: 0, passing: 0, passingCapped5: 0, threadsOver5: 0, passingChars: 0, stoppedEarly: null }
+  const get = async (path: string): Promise<any> => {
+    const url = new URL(path, ORIGIN)
+    if (url.origin !== ORIGIN) throw new Error("Refusing to leave api.ownerrez.com")
+    for (let attempt = 0; ; attempt++) {
+      await pause(250)
+      const res = await fetcher(url.toString(), { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "str-platform-messages-check" } })
+      if (res.ok) return res.json()
+      if (res.status === 429 && attempt === 0) { await pause(30_000); continue }
+      throw new Error(`GET ${url.pathname} returned HTTP ${res.status}`)
+    }
+  }
+  const cutoff = now.getTime() - days * 86_400_000
+  const ms = (d: unknown) => (typeof d === "string" ? Date.parse(d) : NaN)
+  const { redact } = await import("../lib/guest-feedback/redact")
+
+  // 1. All thread pages
+  const active: any[] = []
+  let next: string | null = "/v2/threads?limit=100"
+  try {
+    while (next && r.pagesRead < 100) {
+      const b = await get(next); r.pagesRead++
+      for (const t of itemsOf(b)) {
+        r.threadsListed++
+        if (t?.id == null || !(ms(t.last_message_date_utc) >= cutoff)) continue
+        r.threadsActive++
+        const pid = t.property_id == null ? "" : String(t.property_id)
+        if (props.visible.has(pid)) { r.threadsMapped++; active.push(t) } else if (props.hidden.has(pid)) r.threadsHidden++; else r.threadsUnmapped++
+      }
+      next = typeof b?.next_page_url === "string" && b.next_page_url ? b.next_page_url : null
+    }
+    if (next) r.stoppedEarly = "thread list longer than 100 pages"
+  } catch (e) { r.stoppedEarly = `thread list: ${e instanceof Error ? e.message : String(e)}` }
+  say(`   thread pages read: ${r.pagesRead}; threads listed: ${r.threadsListed}; last message in the last ${days} days: ${r.threadsActive}`)
+  say(`   of those: for a visible property in the app ${r.threadsMapped}, hidden property ${r.threadsHidden}, no property in the app ${r.threadsUnmapped}`)
+
+  // 2. Messages of the mapped threads
+  for (const t of active) {
+    if (r.stoppedEarly) break
+    try {
+      let b = await get(`/v2/messages?threadId=${encodeURIComponent(String(t.id))}&limit=100`)
+      const names: string[] = []
+      const g = b?.guest
+      if (g && typeof g === "object") for (const [k, v] of Object.entries(g)) if (/name/i.test(k) && typeof v === "string") names.push(v)
+      const all = [...itemsOf(b)]
+      for (let p = 1; b?.next_page_url && p < 10; p++) { b = await get(b.next_page_url); all.push(...itemsOf(b)) }
+      r.threadsRead++
+      let pass = 0
+      for (const m of all) {
+        if (typeof m?.from_role !== "string" || !/guest/i.test(m.from_role) || m.is_draft === true || typeof m.body !== "string") continue
+        if (!(ms(m.date_utc) >= cutoff)) continue
+        r.guestMessages++
+        const text = redact(m.body, names)
+        if (text.replace(/\[(?:email|phone|name|address|link|number)\]/g, "").replace(/\s+/g, " ").trim().length < 15) continue
+        pass++; r.passing++; r.passingChars += text.length
+      }
+      r.passingCapped5 += Math.min(pass, 5)
+      if (pass > 5) r.threadsOver5++
+    } catch (e) {
+      r.threadsFailed++
+      if (/HTTP 429/.test(e instanceof Error ? e.message : "")) r.stoppedEarly = "rate limited while reading messages"
+    }
+    if (r.threadsRead % 50 === 0 && r.threadsRead) say(`   ... ${r.threadsRead} of ${active.length} threads read`)
+  }
+  say(`   threads read: ${r.threadsRead}${r.threadsFailed ? `, failed: ${r.threadsFailed}` : ""}`)
+  say(`   guest messages in the window (not drafts): ${r.guestMessages}`)
+  say(`   would pass the 15-character minimum: ${r.passing} (with today's limit of 5 per thread: ${r.passingCapped5}; threads with more than 5: ${r.threadsOver5})`)
+  if (r.stoppedEarly) say(`   STOPPED EARLY: ${r.stoppedEarly} (numbers above are partial)`)
+  return r
+}
+// ── Properties in the app (OwnerRez ids only; read with the service key, GET only) ──
+async function readProperties(): Promise<{ visible: Set<string>; hidden: Set<string> }> {
+  const env: Record<string, string> = {}
+  for (const l of readFileSync(join(__dirname, "..", ".env.local"), "utf8").split(/\r?\n/)) {
+    const m = /^([A-Z0-9_]+)=(.*)$/.exec(l); if (m) env[m[1]] = m[2].replace(/^"|"$/g, "")
+  }
+  const url = env.NEXT_PUBLIC_SUPABASE_URL, key = env.SUPABASE_SERVICE_ROLE_KEY
+  if (!url || !key) throw new Error(".env.local needs NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY")
+  const res = await fetch(`${url}/rest/v1/properties?select=ownerrez_id,is_hidden&ownerrez_id=not.is.null`, { method: "GET", headers: { apikey: key, Authorization: `Bearer ${key}` } })
+  if (!res.ok) throw new Error(`could not read properties (HTTP ${res.status})`)
+  const rows = await res.json() as { ownerrez_id: unknown; is_hidden: boolean | null }[]
+  const visible = new Set<string>(), hidden = new Set<string>()
+  for (const p of rows) (p.is_hidden ? hidden : visible).add(String(p.ownerrez_id))
+  return { visible, hidden }
+}
+
 // ── Token from the database (service key from .env.local) ───────────────────
 async function readToken(): Promise<string> {
   const env: Record<string, string> = {}
@@ -262,6 +363,27 @@ async function main() {
   let token = ""
   try {
     token = await readToken()
+    const ei = process.argv.indexOf("--estimate")
+    if (ei > 0) {
+      const days = Number(process.argv[ei + 1] ?? 240)
+      if (!Number.isInteger(days) || days < 1 || days > 400) throw new Error("--estimate needs a number of days (1-400)")
+      const props = await readProperties()
+      console.log(`Backfill estimate for the last ${days} days (read only; counts only). Properties with an OwnerRez id: ${props.visible.size} visible, ${props.hidden.size} hidden`)
+      const e = await runEstimate(token, (url, init) => fetch(url, { ...init, cache: "no-store" } as any) as any, props, days, s => console.log(s), ms => new Promise(r => setTimeout(r, ms)))
+      // Cost: claude-haiku-5-5 at $0.10 / $0.50 per million input / output tokens (prompts under 100K tokens).
+      // Input per call: system prompt + JSON schema + structured-output overhead (~350 tokens assumed) + the message.
+      // Output per call: the JSON answer (~40 tokens) plus low-effort thinking: 50 to 400 tokens assumed.
+      const { SYSTEM_PROMPT, RESULT_SCHEMA } = await import("../lib/guest-feedback/classify")
+      const fixedIn = Math.ceil((SYSTEM_PROMPT.length + JSON.stringify(RESULT_SCHEMA).length + 40) / 3.5) + 350
+      const cost = (calls: number, chars: number, outPer: number) => (calls * fixedIn + chars / 3.5) * 0.10 / 1e6 + calls * outPer * 0.50 / 1e6
+      const avgChars = e.passing ? e.passingChars / e.passing : 0
+      for (const [label, calls] of [["every passing message", e.passing], ["with the 5-per-thread limit", e.passingCapped5]] as const) {
+        console.log(`   AI calls ${label}: ${calls}; est. input ${Math.round(calls * (fixedIn + avgChars / 3.5) / 1000)}K tokens; cost about $${cost(calls, calls * avgChars, 50).toFixed(2)} to $${cost(calls, calls * avgChars, 400).toFixed(2)}`)
+      }
+      console.log(`   (fixed prompt about ${fixedIn} tokens per call; average redacted message ${Math.round(avgChars)} characters)`)
+      console.log("\nNothing was stored. No names, text or ids were printed.")
+      return
+    }
     const r = await runCheck(token, (url, init) => fetch(url, { ...init, cache: "no-store" } as any) as any, s => console.log(s))
     console.log(`\nOK: the OAuth token can read threads (${r.threads}) and messages (${r.messages ?? "not fetched"}). limit=100 ${r.limitOk ? "works" : r.limitOk === false ? "does NOT work" : "not tested"}. from_role values: ${r.roles?.join(", ") || "none"}. Nothing was stored.`)
   } catch (e) {

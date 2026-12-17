@@ -32,7 +32,7 @@ export class FakeSupabase {
 
   from(name: string): any {
     const filters: ((r: Row) => boolean)[] = []
-    let op: "select" | "insert" | "update" | "upsert" = "select"
+    let op: "select" | "insert" | "update" | "upsert" | "delete" = "select"
     let payload: any = null
     let upsertOpts: any = {}
     let sort: { col: string; asc: boolean } | null = null
@@ -47,7 +47,10 @@ export class FakeSupabase {
       if (name === "alerts" && this.rows("alerts").some(a => a.dedupe_key === row.dedupe_key && !a.resolved_at)) {
         return { error: { code: "23505", message: "duplicate key" } }
       }
-      const base = name === "alerts" ? { resolved_at: null, acknowledged_at: null, notified_at: null } : {}
+      // Column defaults the real tables have and some code relies on
+      const stamp = new Date().toISOString()
+      const base = name === "alerts" ? { resolved_at: null, acknowledged_at: null, notified_at: null }
+        : name === "maintenance_issues" ? { created_at: stamp, updated_at: stamp } : {}
       return { error: null, row: this.add(name, { ...base, ...row }) }
     }
 
@@ -68,6 +71,11 @@ export class FakeSupabase {
         return { data: out, error: null }
       }
       let rows = this.view(name).filter(r => filters.every(f => f(r)))
+      if (op === "delete") {
+        const gone = new Set(rows)
+        this.tables[name] = this.rows(name).filter(r => !gone.has(r))
+        return { data: rows.map(r => ({ ...r })), error: null }
+      }
       if (op === "update") {
         rows.forEach(r => Object.assign(r, payload))
         return { data: rows.map(r => ({ ...r })), error: null }
@@ -88,6 +96,7 @@ export class FakeSupabase {
       select: (_c?: string, o?: any) => { countOnly = !!o?.head; return q },
       insert: (p: any) => { op = "insert"; payload = p; return q },
       update: (p: any) => { op = "update"; payload = p; return q },
+      delete: () => { op = "delete"; return q },
       upsert: (p: any, o: any = {}) => { op = "upsert"; payload = p; upsertOpts = o; return q },
       eq : (c: string, v: any) => { filters.push(r => val(r, c) === v); return q },
       is : (c: string, v: any) => { filters.push(r => val(r, c) === v); return q },
